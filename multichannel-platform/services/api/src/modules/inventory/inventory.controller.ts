@@ -399,26 +399,32 @@ export class InventoryController {
         });
         if (!conn) continue;
 
-        // 1. Check if stock was modified
-        const previousStock = item.trackedStock;
-        if (stock !== undefined && !isNaN(Number(stock))) {
-          const newTrackedStock = Number(stock);
-          if (newTrackedStock !== previousStock) {
-            item.trackedStock = newTrackedStock;
-            item.availableToAllocate = Math.max(0, newTrackedStock - (item.reservedStock || 0) - (item.safetyStock || 0));
-            await item.save();
+        // 1. Stock update logic with asymmetric threshold rule:
+        // Case 1: If requested stock > current platform stock, expand platform master inventory & record InventoryMovement.
+        // Case 2: If requested stock <= current platform stock, push to store only; DO NOT reduce or update platform master stock.
+        const currentPlatformStock = item.trackedStock ?? 0;
+        const requestedChannelStock = stock !== undefined && !isNaN(Number(stock))
+          ? Math.max(0, Number(stock))
+          : item.availableToAllocate;
 
-            await InventoryMovement.create({
-              organizationId: req.tenantId,
-              canonicalVariantId: variant._id,
-              changeType: InventoryChangeType.MANUAL_ADJUSTMENT,
-              quantityChanged: newTrackedStock - previousStock,
-              previousTrackedStock: previousStock,
-              newTrackedStock: newTrackedStock,
-              reason: `Inventory & price adjustment for ${conn.name}`,
-              performedBy: req.user?.userId,
-            });
-          }
+        let platformStockUpdated = false;
+        if (requestedChannelStock > currentPlatformStock) {
+          const stockDelta = requestedChannelStock - currentPlatformStock;
+          item.trackedStock = requestedChannelStock;
+          item.availableToAllocate = Math.max(0, requestedChannelStock - (item.reservedStock || 0) - (item.safetyStock || 0));
+          await item.save();
+
+          await InventoryMovement.create({
+            organizationId: req.tenantId,
+            canonicalVariantId: variant._id,
+            changeType: InventoryChangeType.MANUAL_ADJUSTMENT,
+            quantityChanged: stockDelta,
+            previousTrackedStock: currentPlatformStock,
+            newTrackedStock: requestedChannelStock,
+            reason: `Platform master stock expanded via ${conn.name} channel adjustment (${currentPlatformStock} -> ${requestedChannelStock})`,
+            performedBy: req.user?.userId,
+          });
+          platformStockUpdated = true;
         }
 
         // 2. Check if platform base price or shipping charge modified
@@ -451,7 +457,8 @@ export class InventoryController {
               ? Number(price)
               : (currentFee > 0 ? Math.round(combined * (1 + currentFee / 100) * 100) / 100 : combined));
 
-        const targetStock = item.availableToAllocate;
+        // Use requested channel stock as the target stock for this channel storefront push
+        const targetStock = requestedChannelStock;
 
         // SHOPIFY SYNC
         if (conn.channelType === ChannelType.SHOPIFY) {
@@ -501,6 +508,8 @@ export class InventoryController {
                 status: 'SYNCED',
                 price: targetPrice,
                 stock: targetStock,
+                platformStock: item.trackedStock,
+                platformStockUpdated,
               });
             } else {
               // Publish new product to Shopify if not mapped yet
@@ -562,6 +571,8 @@ export class InventoryController {
                   status: 'PUBLISHED_AND_SYNCED',
                   price: targetPrice,
                   stock: targetStock,
+                  platformStock: item.trackedStock,
+                  platformStockUpdated,
                 });
               }
             }
@@ -691,6 +702,8 @@ export class InventoryController {
               price: targetPrice,
               stock: targetStock,
               listingId,
+              platformStock: item.trackedStock,
+              platformStockUpdated,
               note: 'Successfully pushed and synchronized to eBay',
             });
           } catch (ebayErr: any) {
@@ -731,6 +744,8 @@ export class InventoryController {
               status: 'SYNCED',
               price: targetPrice,
               stock: targetStock,
+              platformStock: item.trackedStock,
+              platformStockUpdated,
             });
           } catch (customErr: any) {
             results.push({
