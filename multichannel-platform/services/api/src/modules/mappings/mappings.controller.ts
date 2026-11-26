@@ -643,6 +643,10 @@ export class MappingsController {
         });
       }
 
+      if (deleted.channelProductId) {
+        await ChannelProduct.deleteOne({ _id: deleted.channelProductId });
+      }
+
       return res.json({
         success: true,
         data: { message: 'Unmapped product record permanently dismissed' },
