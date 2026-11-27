@@ -118,9 +118,11 @@ export class InventoryController {
 
         // Check if row data changed / out-of-sync
         const hasExplicitDataChanged = item.isDataChanged === true || variant?.isDataChanged === true;
+        // Only flag as unsynced if an active, mapped channel product is explicitly OUT_OF_SYNC
         const hasUnsyncedMapping = variantMappings.length > 0 && variantMappings.some((m: any) => {
+          if (m.status !== MappingStatus.MAPPED || !m.channelProductId) return false;
           const chProd: any = m.channelProductId;
-          return chProd?.syncStatus !== SyncStatus.SYNCED;
+          return chProd.syncStatus === SyncStatus.OUT_OF_SYNC;
         });
         const isNeverSynced = variantMappings.length === 0;
 
@@ -303,7 +305,8 @@ export class InventoryController {
             try {
               const { host, token } = await EbayService.getValidCredentials(conn);
               const { marketplaceId, currency, siteId } = EbayService.resolveMarketplace(conn);
-              const existingListingId = chProd.externalListingId || (chProd.externalProductId && /^\d+$/.test(chProd.externalProductId) ? chProd.externalProductId : undefined);
+              const rawListing = chProd.externalListingId || chProd.externalProductId || chProd.rawPayload?.listingId || chProd.sku;
+              const existingListingId = chProd.externalListingId || String(rawListing || '').match(/\d{9,14}/)?.[0];
               const updateResult = await EbayService.updatePriceAndInventory(host, token, {
                 sku: chProd.sku,
                 listingId: existingListingId,
@@ -600,9 +603,8 @@ export class InventoryController {
             }).populate('channelProductId');
 
             let channelProd: any = mapping?.channelProductId;
-            const existingListingId = channelProd?.externalListingId ||
-              (channelProd?.externalProductId && /^\d+$/.test(channelProd.externalProductId) ? channelProd.externalProductId : undefined) ||
-              channelProd?.rawPayload?.listingId;
+            const rawListing = channelProd?.externalListingId || channelProd?.externalProductId || channelProd?.rawPayload?.listingId || channelProd?.sku;
+            const existingListingId = channelProd?.externalListingId || String(rawListing || '').match(/\d{9,14}/)?.[0];
             const targetSku = channelProd?.sku || variant.sku;
 
             // 1. Try dedicated fast price & inventory update first
@@ -615,6 +617,15 @@ export class InventoryController {
               currency,
               siteId,
             });
+
+            if (updateResult.isEnded) {
+              if (channelProd?._id) {
+                channelProd.status = ChannelProductStatus.ENDED;
+                channelProd.syncStatus = SyncStatus.OUT_OF_SYNC;
+                await channelProd.save();
+              }
+              throw new Error(`Listing for SKU ${targetSku} has ended on eBay`);
+            }
 
             let listingId = updateResult.listingId || existingListingId;
 
@@ -766,6 +777,25 @@ export class InventoryController {
       variant.isDataChanged = false;
       variant.lastSyncedAt = new Date();
       await variant.save();
+
+      // Also ensure all mapped ChannelProducts for this variant reflect SYNCED status
+      const mappingIds = await ProductMapping.find({
+        organizationId: req.tenantId,
+        canonicalVariantId: variant._id,
+        status: MappingStatus.MAPPED,
+      }).distinct('channelProductId');
+
+      if (mappingIds.length > 0) {
+        await ChannelProduct.updateMany(
+          { _id: { $in: mappingIds } },
+          {
+            $set: {
+              syncStatus: SyncStatus.SYNCED,
+              lastSyncedAt: new Date(),
+            },
+          }
+        );
+      }
 
       return res.json({
         success: true,

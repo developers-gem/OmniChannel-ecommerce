@@ -9,6 +9,8 @@ import {
   ChannelType,
   ChannelStatus,
   MappingStatus,
+  ChannelProductStatus,
+  SyncStatus,
 } from '@multichannel/shared';
 import { EbayService } from './ebay.service';
 import { ShopifyService } from './shopify.service';
@@ -132,7 +134,21 @@ export class SyncSchedulerService {
         const canonicalProduct: any = mapping.canonicalProductId;
         const chProd: any = mapping.channelProductId;
 
-        if (!variant || !chProd || !chProd.sku) continue;
+        if (!variant || !chProd || !chProd.sku || !canonicalProduct) {
+          // If canonical product or variant was deleted from platform catalog, detach mapping immediately
+          if (mapping.status === MappingStatus.MAPPED) {
+            mapping.status = MappingStatus.UNMAPPED;
+            mapping.unmappedReason = 'Canonical product or variant deleted from platform catalog';
+            mapping.unmappedAt = new Date();
+            await mapping.save().catch(() => {});
+          }
+          continue;
+        }
+
+        // Only push updates for actively mapped products
+        if (chProd.status !== ChannelProductStatus.ACTIVE || mapping.status !== MappingStatus.MAPPED) {
+          continue;
+        }
 
         const invItem = await InventoryItem.findOne({
           organizationId: conn.organizationId,
@@ -151,7 +167,8 @@ export class SyncSchedulerService {
             .map((img: any) => (typeof img === 'string' ? img : img.url))
             .filter(Boolean);
 
-          const existingListingId = chProd.externalListingId || (chProd.externalProductId && /^\d+$/.test(chProd.externalProductId) ? chProd.externalProductId : undefined);
+          const rawListing = chProd.externalListingId || chProd.externalProductId || chProd.rawPayload?.listingId || chProd.sku;
+          const existingListingId = chProd.externalListingId || String(rawListing || '').match(/\d{9,14}/)?.[0];
 
           const setResult = await EbayService.setInventoryItem(host, token, chProd.sku, {
             title: canonicalProduct?.title || variant.title,
@@ -163,6 +180,19 @@ export class SyncSchedulerService {
             marketplaceId,
             listingId: existingListingId,
           });
+
+          if (setResult?.isEnded) {
+            chProd.status = ChannelProductStatus.ENDED;
+            chProd.syncStatus = SyncStatus.OUT_OF_SYNC;
+            await chProd.save();
+
+            mapping.status = MappingStatus.UNMAPPED;
+            mapping.unmappedReason = 'Listing ended on eBay';
+            mapping.unmappedAt = new Date();
+            await mapping.save();
+            logger.info(`SyncScheduler: Marked SKU ${chProd.sku} as ENDED and UNMAPPED because listing has ended on eBay`);
+            continue;
+          }
 
           if (setResult?.success) {
             chProd.inventoryQuantity = currentStock;

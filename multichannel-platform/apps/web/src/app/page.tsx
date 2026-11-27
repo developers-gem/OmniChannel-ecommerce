@@ -39,3 +39,16 @@ export default function RootPage() {
     </div>
   );
 }
+
+
+/**
+ * 
+ * MONGODB_URI=mongodb+srv://developers_db_user:developers123@cluster0.6ttwc0c.mongodb.net/rani-jeweller
+JWT_SECRET=Rani@Admin#2026SecureKey!
+STRIPE_SECRET_KEY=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
+NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY=pk_live_51TTInkQZ8Q9KN0dM7c8OQpByIGVvJIDyRR2MR9OXT1gziuTRSWqXLSMu8stYrXWazvbZAbz7IznajrRQ5vG5VNQJ00jJO8X89z
+NEXT_PUBLIC_BASE_URL=https://ranidesignerhut.co.uk
+NEXT_PUBLIC_URL=https://ranidesignerhut.co.uk
+EMAIL_USER=pragati62063@gmail.com
+EMAIL_PASS=laawamzrnfaoteap
+ */

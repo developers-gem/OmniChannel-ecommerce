@@ -525,7 +525,8 @@ export class ProductsController {
                 organizationId: req.tenantId,
                 canonicalVariantId: m.canonicalVariantId,
               });
-              const existingListingId = chProd.externalListingId || (chProd.externalProductId && /^\d+$/.test(chProd.externalProductId) ? chProd.externalProductId : undefined);
+              const rawListing = chProd.externalListingId || chProd.externalProductId || chProd.rawPayload?.listingId || chProd.sku;
+              const existingListingId = chProd.externalListingId || String(rawListing || '').match(/\d{9,14}/)?.[0];
               await EbayService.setInventoryItem(host, token, chProd.sku, {
                 title: product.title,
                 description: product.description || product.title,
@@ -666,17 +667,22 @@ export class ProductsController {
           }
         } else if (conn.channelType === ChannelType.EBAY) {
           try {
+            const rawListing =
+              chProd?.externalListingId ||
+              chProd?.externalProductId ||
+              chProd?.rawPayload?.listingId ||
+              chProd?.rawPayload?.itemId ||
+              chProd?.rawPayload?.ebayItem?.listingId ||
+              chProd?.rawPayload?.ebayItem?.itemId ||
+              chProd?.sku;
+            const listingId = String(rawListing || '').match(/\d{9,14}/)?.[0];
             const sku =
               chProd?.sku ||
               variants.find((v) => v._id.toString() === m.canonicalVariantId?.toString())?.sku ||
               product.masterSku;
-            const listingId =
-              chProd?.externalListingId ||
-              (chProd?.externalProductId && /^\d+$/.test(chProd.externalProductId)
-                ? chProd.externalProductId
-                : undefined);
             const { host, token } = await EbayService.getValidCredentials(conn);
-            const ok = await EbayService.deleteInventoryItem(host, token, sku, listingId);
+            const { siteId } = EbayService.resolveMarketplace(conn);
+            const ok = await EbayService.deleteInventoryItem(host, token, sku, listingId, siteId);
             if (ok) {
               unmappedStores.push(`eBay (${conn.name})`);
               unmappedCount++;
@@ -690,7 +696,17 @@ export class ProductsController {
         }
 
         if (chProd?._id) {
-          await ChannelProduct.deleteOne({ _id: chProd._id });
+          if (conn.channelType === ChannelType.EBAY) {
+            // Keep tombstone record marked ENDED so background sync scheduler never resurrects it
+            await ChannelProduct.findByIdAndUpdate(chProd._id, {
+              $set: {
+                status: ChannelProductStatus.ENDED,
+                syncStatus: SyncStatus.OUT_OF_SYNC,
+              },
+            });
+          } else {
+            await ChannelProduct.deleteOne({ _id: chProd._id });
+          }
         }
       } else {
         // Unmap only: keep store listing alive on eBay / Shopify, only detach mapping
@@ -851,24 +867,38 @@ export class ProductsController {
             }
           } else if (conn.channelType === ChannelType.EBAY) {
             try {
+              const rawListing =
+                chProd?.externalListingId ||
+                chProd?.externalProductId ||
+                chProd?.rawPayload?.listingId ||
+                chProd?.rawPayload?.itemId ||
+                chProd?.rawPayload?.ebayItem?.listingId ||
+                chProd?.rawPayload?.ebayItem?.itemId ||
+                chProd?.sku;
+              const listingId = String(rawListing || '').match(/\d{9,14}/)?.[0];
               const sku =
                 chProd?.sku ||
                 variants.find((v) => v._id.toString() === m.canonicalVariantId?.toString())?.sku ||
                 product.masterSku;
-              const listingId =
-                chProd?.externalListingId ||
-                (chProd?.externalProductId && /^\d+$/.test(chProd.externalProductId)
-                  ? chProd.externalProductId
-                  : undefined);
               const { host, token } = await EbayService.getValidCredentials(conn);
-              await EbayService.deleteInventoryItem(host, token, sku, listingId);
+              const { siteId } = EbayService.resolveMarketplace(conn);
+              await EbayService.deleteInventoryItem(host, token, sku, listingId, siteId);
             } catch (ebErr: any) {
               logger.warn(`Could not delete eBay item for product ${product.masterSku}: ${ebErr.message}`);
             }
           }
 
           if (chProd?._id) {
-            await ChannelProduct.deleteOne({ _id: chProd._id });
+            if (conn.channelType === ChannelType.EBAY) {
+              await ChannelProduct.findByIdAndUpdate(chProd._id, {
+                $set: {
+                  status: ChannelProductStatus.ENDED,
+                  syncStatus: SyncStatus.OUT_OF_SYNC,
+                },
+              });
+            } else {
+              await ChannelProduct.deleteOne({ _id: chProd._id });
+            }
           }
         } else {
           // Detach only: keep store listing active
@@ -985,17 +1015,22 @@ export class ProductsController {
             }
           } else if (conn.channelType === ChannelType.EBAY) {
             try {
+              const rawListing =
+                chProd?.externalListingId ||
+                chProd?.externalProductId ||
+                chProd?.rawPayload?.listingId ||
+                chProd?.rawPayload?.itemId ||
+                chProd?.rawPayload?.ebayItem?.listingId ||
+                chProd?.rawPayload?.ebayItem?.itemId ||
+                chProd?.sku;
+              const listingId = String(rawListing || '').match(/\d{9,14}/)?.[0];
               const sku =
                 chProd?.sku ||
                 variants.find((v) => v._id.toString() === m.canonicalVariantId?.toString())?.sku ||
                 product.masterSku;
-              const listingId =
-                chProd?.externalListingId ||
-                (chProd?.externalProductId && /^\d+$/.test(chProd.externalProductId)
-                  ? chProd.externalProductId
-                  : undefined);
               const { host, token } = await EbayService.getValidCredentials(conn);
-              await EbayService.deleteInventoryItem(host, token, sku, listingId);
+              const { siteId } = EbayService.resolveMarketplace(conn);
+              await EbayService.deleteInventoryItem(host, token, sku, listingId, siteId);
               unmappedStores.push(`eBay (${conn.name})`);
             } catch (ebErr: any) {
               logger.warn(`Could not delete eBay item for product ${product.masterSku}: ${ebErr.message}`);
@@ -1005,7 +1040,16 @@ export class ProductsController {
           }
 
           if (chProd?._id) {
-            await ChannelProduct.deleteOne({ _id: chProd._id });
+            if (conn.channelType === ChannelType.EBAY) {
+              await ChannelProduct.findByIdAndUpdate(chProd._id, {
+                $set: {
+                  status: ChannelProductStatus.ENDED,
+                  syncStatus: SyncStatus.OUT_OF_SYNC,
+                },
+              });
+            } else {
+              await ChannelProduct.deleteOne({ _id: chProd._id });
+            }
           }
         } else {
           unmappedStores.push(conn.name);

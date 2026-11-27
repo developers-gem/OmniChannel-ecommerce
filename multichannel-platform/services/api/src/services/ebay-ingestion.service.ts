@@ -191,41 +191,18 @@ export class EbayIngestionService {
     }
 
     if (!canonicalProduct) {
-      // If the item on eBay is ended, unpublished, or inactive, NEVER auto-create a CanonicalProduct in the Master Catalog!
-      if (!isLiveActive) {
-        return {
-          canonicalProductId: null,
-          canonicalVariantId: null,
-          channelProductId: channelProduct._id,
-          mappingId: null,
-          isNewProduct: false,
-          isNewVariant: false,
-          sku: cleanSku,
-          listingId,
-        };
-      }
-
-      canonicalProduct = await CanonicalProduct.create({
-        organizationId,
-        title,
-        masterSku: cleanSku,
-        description,
-        brand,
-        category,
-        tags: ['eBay'],
-        images: images.map((url: string, idx: number) => ({
-          url,
-          altText: title,
-          position: idx + 1,
-          isPrimary: idx === 0,
-        })),
-        defaultCostPrice: 0,
-        defaultRetailPrice: price,
-        totalVariants: 1,
-        status: ProductStatus.ACTIVE,
-      });
-      isNewProduct = true;
-      logger.info(`[eBay Ingestion] Created new CanonicalProduct "${title}" (SKU: ${cleanSku})`);
+      // Background sync must NEVER unilaterally create new CanonicalProducts in the Master Catalog!
+      // External store items without an existing platform product belong strictly in the Unmapped Products view (/unmapped-products).
+      return {
+        canonicalProductId: null,
+        canonicalVariantId: null,
+        channelProductId: channelProduct._id,
+        mappingId: null,
+        isNewProduct: false,
+        isNewVariant: false,
+        sku: cleanSku,
+        listingId,
+      };
     } else {
       // Sync description, or images if canonical product had empty fields
       let canonicalChanged = false;
@@ -359,6 +336,18 @@ export class EbayIngestionService {
     });
 
     if (mapping) {
+      if (mapping.status === MappingStatus.UNMAPPED && mapping.unmappedReason?.toLowerCase().includes('unmapped')) {
+        return {
+          canonicalProductId: canonicalProduct._id,
+          canonicalVariantId: variant._id,
+          channelProductId: channelProduct._id,
+          mappingId: mapping._id,
+          isNewProduct,
+          isNewVariant,
+          sku: cleanSku,
+          listingId,
+        };
+      }
       mapping.canonicalProductId = canonicalProduct._id;
       mapping.canonicalVariantId = variant._id;
       mapping.channelConnectionId = connection._id;

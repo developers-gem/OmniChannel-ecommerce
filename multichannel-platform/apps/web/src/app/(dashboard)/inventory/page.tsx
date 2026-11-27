@@ -214,11 +214,15 @@ export default function InventoryPage() {
       const res: any = await api.post(`/inventory/${variantId}/sync-channels`, { channels });
       return res.data || res;
     },
-    onSuccess: (data: any) => {
-      queryClient.invalidateQueries({ queryKey: ['inventory-items'] });
-      queryClient.invalidateQueries({ queryKey: ['canonical-products'] });
-      queryClient.invalidateQueries({ queryKey: ['product-mappings'] });
-      queryClient.invalidateQueries({ queryKey: ['products-summary-counts'] });
+    onSuccess: async (data: any) => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['inventory-items'], exact: false }),
+        queryClient.invalidateQueries({ queryKey: ['canonical-products'], exact: false }),
+        queryClient.invalidateQueries({ queryKey: ['product-mappings'], exact: false }),
+        queryClient.invalidateQueries({ queryKey: ['products-summary-counts'], exact: false }),
+      ]);
+      await queryClient.refetchQueries({ queryKey: ['inventory-items'] });
+
       const results = data?.results || [];
       const anyExpanded = results.some((r: any) => r.platformStockUpdated);
       const msg = anyExpanded
