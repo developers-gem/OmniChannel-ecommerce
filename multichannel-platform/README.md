@@ -63,3 +63,5 @@ npm run dev:web     # Next.js frontend on port 3000
 - [Progress Log](file:///c:/Users/acer/Desktop/nr/multichannel-platform/docs/PROGRESS.md)
 
 
+
+<!-- hello -->
