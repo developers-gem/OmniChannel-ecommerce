@@ -29,6 +29,92 @@ import { EbayService } from '../../services/ebay.service';
 import { NotificationService } from '../../services/notification.service';
 
 export class SyncController {
+  private static async finalizeChannelPush(params: {
+    tenantId: any;
+    variantId: any;
+    chProd: any;
+    mode: 'CATALOG' | 'STOCK' | 'PRICE';
+    expectedStock?: number;
+  }) {
+    const { tenantId, variantId, chProd, mode, expectedStock } = params;
+    const [invItem, variant] = await Promise.all([
+      InventoryItem.findOne({ organizationId: tenantId, canonicalVariantId: variantId }),
+      ProductVariant.findOne({ _id: variantId, organizationId: tenantId }),
+    ]);
+
+    const mappings = await ProductMapping.find({
+      organizationId: tenantId,
+      canonicalVariantId: variantId,
+      status: MappingStatus.MAPPED,
+    }).populate('channelProductId');
+
+    const activeChannelProds = mappings
+      .map((m: any) => m.channelProductId)
+      .filter((cp: any) => cp && cp.status !== ChannelProductStatus.ENDED);
+
+    const targetStock = expectedStock ?? invItem?.availableToAllocate ?? 0;
+
+    if (mode === 'STOCK') {
+      const allStocksMatch = activeChannelProds.every((cp: any) =>
+        cp._id.toString() === chProd._id.toString()
+          ? true
+          : cp.inventoryQuantity === targetStock
+      );
+      if (invItem && allStocksMatch && invItem.isDataChanged) {
+        invItem.isDataChanged = false;
+        invItem.lastSyncedAt = new Date();
+        await invItem.save();
+      }
+      chProd.syncStatus = !variant?.isDataChanged ? SyncStatus.SYNCED : SyncStatus.OUT_OF_SYNC;
+      await chProd.save();
+      return;
+    }
+
+    // CATALOG or PRICE mode
+    chProd.syncStatus = !invItem?.isDataChanged ? SyncStatus.SYNCED : SyncStatus.OUT_OF_SYNC;
+    await chProd.save();
+
+    if (variant?.isDataChanged) {
+      const siblingPending = activeChannelProds.some((cp: any) =>
+        cp._id.toString() !== chProd._id.toString() && cp.syncStatus === SyncStatus.OUT_OF_SYNC
+      );
+      if (!siblingPending) {
+        variant.isDataChanged = false;
+        variant.lastSyncedAt = new Date();
+        await variant.save();
+      }
+    }
+  }
+
+  // GET /api/v1/sync/jobs/:id - Get single synchronization job status
+  static async getJobById(req: Request, res: Response) {
+    try {
+      const job = await SyncJob.findOne({
+        _id: req.params.id,
+        organizationId: req.tenantId,
+      })
+        .populate('channelConnectionId', 'name channelType')
+        .lean();
+
+      if (!job) {
+        return res.status(404).json({
+          success: false,
+          error: { message: 'Sync job not found', code: 'NOT_FOUND' },
+        });
+      }
+
+      return res.json({
+        success: true,
+        data: job,
+      });
+    } catch (error: any) {
+      return res.status(500).json({
+        success: false,
+        error: { message: error.message || 'Failed to fetch sync job' },
+      });
+    }
+  }
+
   // GET /api/v1/sync/jobs - List synchronization jobs and status
   static async listJobs(req: Request, res: Response) {
     try {
@@ -125,6 +211,124 @@ export class SyncController {
                 });
 
             for (const conn of connections) {
+              // When triggered from Channel Integrations "Sync Catalog", push Master Catalog updates to the store first
+              if (details?.pushCatalogUpdates) {
+                const mappedItems = await ProductMapping.find({
+                  organizationId: req.tenantId,
+                  channelConnectionId: conn._id,
+                  status: MappingStatus.MAPPED,
+                })
+                  .populate('canonicalProductId')
+                  .populate('canonicalVariantId')
+                  .populate('channelProductId');
+
+                const pushedCanonicalIds = new Set<string>();
+                for (const mapping of mappedItems) {
+                  const canonicalProd: any = mapping.canonicalProductId;
+                  const variant: any = mapping.canonicalVariantId;
+                  const chProd: any = mapping.channelProductId;
+                  if (!canonicalProd || !chProd || chProd.status === ChannelProductStatus.ENDED) continue;
+
+                  const images = (canonicalProd.images || [])
+                    .map((img: any) => (typeof img === 'string' ? img : img.url))
+                    .filter((u: any) => typeof u === 'string' && u.startsWith('http'));
+
+                  if (conn.channelType === ChannelType.SHOPIFY && chProd.externalProductId) {
+                    const canonicalKey = canonicalProd._id.toString();
+                    try {
+                      if (!pushedCanonicalIds.has(canonicalKey)) {
+                        const { domain, token } = ShopifyService.getCredentials(conn);
+                        await ShopifyService.updateProduct(domain, token, chProd.externalProductId, {
+                          title: canonicalProd.title,
+                          description: canonicalProd.description,
+                          brand: canonicalProd.brand,
+                          category: canonicalProd.category,
+                          tags: canonicalProd.tags,
+                          images,
+                        });
+                        pushedCanonicalIds.add(canonicalKey);
+                      }
+                      chProd.title = canonicalProd.title;
+                      chProd.lastSyncedAt = new Date();
+                      if (variant?._id) {
+                        await SyncController.finalizeChannelPush({
+                          tenantId: req.tenantId,
+                          variantId: variant._id,
+                          chProd,
+                          mode: 'CATALOG',
+                        });
+                      } else {
+                        chProd.syncStatus = SyncStatus.SYNCED;
+                        await chProd.save();
+                      }
+                      syncedCount++;
+                    } catch (shCatErr: any) {
+                      logger.warn(`Failed to push Shopify catalog update for product ${chProd.externalProductId}: ${shCatErr.message}`);
+                    }
+                  } else if (conn.channelType === ChannelType.EBAY) {
+                    try {
+                      const { host, token } = await EbayService.getValidCredentials(conn);
+                      const { marketplaceId, siteId } = EbayService.resolveMarketplace(conn);
+                      const existingListingId =
+                        chProd.externalListingId ||
+                        (chProd.externalProductId && /^\d+$/.test(chProd.externalProductId) ? chProd.externalProductId : undefined);
+                      const reviseRes = await EbayService.reviseTradingItemDetails(host, token, {
+                        listingId: existingListingId,
+                        sku: chProd.sku,
+                        title: canonicalProd.title,
+                        description: canonicalProd.description,
+                        images,
+                        brand: canonicalProd.brand,
+                        category: canonicalProd.category,
+                        marketplaceId,
+                        siteId,
+                      });
+                      if (reviseRes.success) {
+                        chProd.title = canonicalProd.title;
+                        chProd.lastSyncedAt = new Date();
+                        if (variant?._id) {
+                          await SyncController.finalizeChannelPush({
+                            tenantId: req.tenantId,
+                            variantId: variant._id,
+                            chProd,
+                            mode: 'CATALOG',
+                          });
+                        } else {
+                          chProd.syncStatus = SyncStatus.SYNCED;
+                          await chProd.save();
+                        }
+                        syncedCount++;
+                      } else if (reviseRes.isEnded) {
+                        chProd.status = ChannelProductStatus.ENDED;
+                        chProd.syncStatus = SyncStatus.OUT_OF_SYNC;
+                        await chProd.save();
+                        mapping.status = MappingStatus.UNMAPPED;
+                        mapping.unmappedAt = new Date();
+                        mapping.unmappedReason = 'Listing ended on eBay';
+                        await mapping.save();
+                      }
+                    } catch (ebayCatErr: any) {
+                      logger.warn(`Failed to push eBay catalog update for SKU ${chProd.sku}: ${ebayCatErr.message}`);
+                    }
+                  } else if (conn.channelType === ChannelType.CUSTOM_STORE || String(conn.channelType).toUpperCase().includes('CUSTOM')) {
+                    chProd.title = canonicalProd.title;
+                    chProd.lastSyncedAt = new Date();
+                    if (variant?._id) {
+                      await SyncController.finalizeChannelPush({
+                        tenantId: req.tenantId,
+                        variantId: variant._id,
+                        chProd,
+                        mode: 'CATALOG',
+                      });
+                    } else {
+                      chProd.syncStatus = SyncStatus.SYNCED;
+                      await chProd.save();
+                    }
+                    syncedCount++;
+                  }
+                }
+              }
+
               if (conn.channelType === ChannelType.SHOPIFY) {
                 try {
                   const { domain, token } = ShopifyService.getCredentials(conn);
@@ -201,73 +405,104 @@ export class SyncController {
               const conn: any = mapping.channelConnectionId;
               const chProd: any = mapping.channelProductId;
               const variant: any = mapping.canonicalVariantId;
+              if (!conn || !chProd || !variant || chProd.status === ChannelProductStatus.ENDED) continue;
 
-              if (conn?.channelType === ChannelType.SHOPIFY && chProd && variant) {
+              const invItem = await InventoryItem.findOne({
+                organizationId: req.tenantId,
+                canonicalVariantId: variant._id,
+              });
+              if (!invItem) continue;
+
+              const targetStock = Math.max(0, invItem.availableToAllocate ?? invItem.trackedStock ?? 0);
+
+              if (conn.channelType === ChannelType.SHOPIFY) {
                 try {
                   const { domain, token } = ShopifyService.getCredentials(conn);
-                  const invItem = await InventoryItem.findOne({
-                    organizationId: req.tenantId,
-                    canonicalVariantId: variant._id,
-                  });
+                  let invItemId = chProd.rawPayload?.variant?.inventory_item_id;
+                  if (!invItemId && chProd.externalVariantId) {
+                    invItemId = await ShopifyService.getVariantInventoryItemId(domain, token, chProd.externalVariantId);
+                    if (invItemId) {
+                      chProd.rawPayload = {
+                        ...(chProd.rawPayload || {}),
+                        variant: { ...(chProd.rawPayload?.variant || {}), inventory_item_id: invItemId },
+                      };
+                    }
+                  }
 
-                  const invItemId = chProd.rawPayload?.variant?.inventory_item_id;
-                  if (invItem && invItemId) {
+                  if (invItemId) {
                     const success = await ShopifyService.setInventoryLevel(
                       domain,
                       token,
                       String(invItemId),
-                      invItem.availableToAllocate
+                      targetStock
                     );
 
                     if (success) {
-                      chProd.inventoryQuantity = invItem.availableToAllocate;
+                      chProd.inventoryQuantity = targetStock;
                       chProd.lastSyncedAt = new Date();
-                      await chProd.save();
+                      await SyncController.finalizeChannelPush({
+                        tenantId: req.tenantId,
+                        variantId: variant._id,
+                        chProd,
+                        mode: 'STOCK',
+                        expectedStock: targetStock,
+                      });
                       syncedCount++;
                     }
                   }
                 } catch (invErr: any) {
                   logger.warn(`Failed to sync inventory for variant ${variant.sku}: ${invErr.message}`);
                 }
-              } else if (conn?.channelType === ChannelType.EBAY && chProd && variant) {
+              } else if (conn.channelType === ChannelType.EBAY && chProd.sku) {
                 try {
                   const { host, token } = await EbayService.getValidCredentials(conn);
                   const { marketplaceId, currency, siteId } = EbayService.resolveMarketplace(conn);
-                  const invItem = await InventoryItem.findOne({
-                    organizationId: req.tenantId,
-                    canonicalVariantId: variant._id,
+                  const existingListingId = chProd.externalListingId || (chProd.externalProductId && /^\d+$/.test(chProd.externalProductId) ? chProd.externalProductId : undefined);
+                  const updateResult = await EbayService.updatePriceAndInventory(host, token, {
+                    sku: chProd.sku,
+                    listingId: existingListingId,
+                    quantity: targetStock,
+                    marketplaceId,
+                    currency,
+                    siteId,
                   });
-                  if (invItem && chProd.sku) {
-                    const existingListingId = chProd.externalListingId || (chProd.externalProductId && /^\d+$/.test(chProd.externalProductId) ? chProd.externalProductId : undefined);
-                    const updateResult = await EbayService.updatePriceAndInventory(host, token, {
-                      sku: chProd.sku,
-                      listingId: existingListingId,
-                      quantity: invItem.availableToAllocate,
-                      marketplaceId,
-                      currency,
-                      siteId,
-                    });
-                    if (updateResult?.success) {
-                      chProd.inventoryQuantity = invItem.availableToAllocate;
-                      chProd.lastSyncedAt = new Date();
-                      if (updateResult.listingId) {
-                        chProd.externalListingId = updateResult.listingId;
-                      }
-                      await chProd.save();
-                      syncedCount++;
-                    } else if (updateResult?.isEnded) {
-                      chProd.status = ChannelProductStatus.ENDED;
-                      chProd.syncStatus = SyncStatus.OUT_OF_SYNC;
-                      await chProd.save();
-                      mapping.status = MappingStatus.UNMAPPED;
-                      mapping.unmappedAt = new Date();
-                      mapping.unmappedReason = 'Listing ended on eBay';
-                      await mapping.save();
+                  if (updateResult?.success) {
+                    chProd.inventoryQuantity = targetStock;
+                    chProd.lastSyncedAt = new Date();
+                    if (updateResult.listingId) {
+                      chProd.externalListingId = updateResult.listingId;
                     }
+                    await SyncController.finalizeChannelPush({
+                      tenantId: req.tenantId,
+                      variantId: variant._id,
+                      chProd,
+                      mode: 'STOCK',
+                      expectedStock: targetStock,
+                    });
+                    syncedCount++;
+                  } else if (updateResult?.isEnded) {
+                    chProd.status = ChannelProductStatus.ENDED;
+                    chProd.syncStatus = SyncStatus.OUT_OF_SYNC;
+                    await chProd.save();
+                    mapping.status = MappingStatus.UNMAPPED;
+                    mapping.unmappedAt = new Date();
+                    mapping.unmappedReason = 'Listing ended on eBay';
+                    await mapping.save();
                   }
                 } catch (ebayInvErr: any) {
                   logger.warn(`Failed to sync eBay inventory for SKU ${chProd.sku}: ${ebayInvErr.message}`);
                 }
+              } else if (conn.channelType === ChannelType.CUSTOM_STORE || String(conn.channelType).toUpperCase().includes('CUSTOM')) {
+                chProd.inventoryQuantity = targetStock;
+                chProd.lastSyncedAt = new Date();
+                await SyncController.finalizeChannelPush({
+                  tenantId: req.tenantId,
+                  variantId: variant._id,
+                  chProd,
+                  mode: 'STOCK',
+                  expectedStock: targetStock,
+                });
+                syncedCount++;
               }
             }
             logger.info(`Inventory sync finished. Synced ${syncedCount} items.`);
@@ -295,13 +530,17 @@ export class SyncController {
               const chProd: any = mapping.channelProductId;
               const variant: any = mapping.canonicalVariantId;
               const prod: any = mapping.canonicalProductId;
+              if (!conn || !chProd || !variant || chProd.status === ChannelProductStatus.ENDED) continue;
 
               const defaultFee = conn?.channelType === ChannelType.EBAY
                 ? 15
                 : (conn?.channelType === ChannelType.SHOPIFY ? 5 : 10);
-              const feePercent = typeof conn?.config?.markupPercent === 'number'
-                ? conn.config.markupPercent
-                : defaultFee;
+              const feePercent =
+                mapping.priceModifier?.type === 'PERCENTAGE' && typeof mapping.priceModifier?.value === 'number'
+                  ? mapping.priceModifier.value
+                  : typeof conn?.config?.markupPercent === 'number'
+                  ? conn.config.markupPercent
+                  : defaultFee;
 
               const basePrice = typeof variant?.retailPrice === 'number' && variant.retailPrice > 0
                 ? variant.retailPrice
@@ -315,7 +554,7 @@ export class SyncController {
                 : combinedPrice;
               const finalPrice = Math.max(conn?.channelType === ChannelType.EBAY ? 0.99 : 0.01, Number(computedPrice.toFixed(2)));
 
-              if (conn?.channelType === ChannelType.SHOPIFY && chProd?.externalVariantId && variant) {
+              if (conn.channelType === ChannelType.SHOPIFY && chProd.externalVariantId) {
                 try {
                   const { domain, token } = ShopifyService.getCredentials(conn);
 
@@ -329,13 +568,18 @@ export class SyncController {
                   if (success) {
                     chProd.price = finalPrice;
                     chProd.lastSyncedAt = new Date();
-                    await chProd.save();
+                    await SyncController.finalizeChannelPush({
+                      tenantId: req.tenantId,
+                      variantId: variant._id,
+                      chProd,
+                      mode: 'PRICE',
+                    });
                     syncedCount++;
                   }
                 } catch (priceErr: any) {
                   logger.warn(`Failed to sync price for variant ${variant.sku}: ${priceErr.message}`);
                 }
-              } else if (conn?.channelType === ChannelType.EBAY && chProd?.sku && variant) {
+              } else if (conn.channelType === ChannelType.EBAY && chProd.sku) {
                 try {
                   const { host, token } = await EbayService.getValidCredentials(conn);
                   const { marketplaceId, currency, siteId } = EbayService.resolveMarketplace(conn);
@@ -344,7 +588,6 @@ export class SyncController {
                     sku: chProd.sku,
                     listingId: existingListingId,
                     price: finalPrice,
-                    quantity: chProd.inventoryQuantity || 0,
                     marketplaceId,
                     currency,
                     siteId,
@@ -355,7 +598,12 @@ export class SyncController {
                     if (updateResult.listingId) {
                       chProd.externalListingId = updateResult.listingId;
                     }
-                    await chProd.save();
+                    await SyncController.finalizeChannelPush({
+                      tenantId: req.tenantId,
+                      variantId: variant._id,
+                      chProd,
+                      mode: 'PRICE',
+                    });
                     syncedCount++;
                   } else if (updateResult?.isEnded) {
                     chProd.status = ChannelProductStatus.ENDED;
@@ -369,10 +617,15 @@ export class SyncController {
                 } catch (ebayPriceErr: any) {
                   logger.warn(`Failed to sync eBay price for SKU ${chProd.sku}: ${ebayPriceErr.message}`);
                 }
-              } else if ((conn?.channelType === ChannelType.CUSTOM_STORE || String(conn?.channelType).toUpperCase().includes('CUSTOM')) && chProd) {
+              } else if (conn.channelType === ChannelType.CUSTOM_STORE || String(conn.channelType).toUpperCase().includes('CUSTOM')) {
                 chProd.price = finalPrice;
                 chProd.lastSyncedAt = new Date();
-                await chProd.save();
+                await SyncController.finalizeChannelPush({
+                  tenantId: req.tenantId,
+                  variantId: variant._id,
+                  chProd,
+                  mode: 'PRICE',
+                });
                 syncedCount++;
               }
             }

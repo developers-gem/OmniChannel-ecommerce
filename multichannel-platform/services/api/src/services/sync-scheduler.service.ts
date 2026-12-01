@@ -150,6 +150,11 @@ export class SyncSchedulerService {
           canonicalVariantId: variant._id,
         });
 
+        // Respect unpushed Master Catalog changes (e.g. Safe CSV mode) until explicitly pushed via Sync buttons
+        if (invItem?.isDataChanged || variant?.isDataChanged || chProd.syncStatus === SyncStatus.OUT_OF_SYNC) {
+          continue;
+        }
+
         const currentStock = invItem?.availableToAllocate ?? 0;
         const currentPrice = variant.retailPrice || canonicalProduct?.defaultRetailPrice || 0;
 
@@ -242,11 +247,17 @@ export class SyncSchedulerService {
         const variant: any = mapping.canonicalVariantId;
         const chProd: any = mapping.channelProductId;
         if (!variant || !chProd) continue;
+        if (chProd.status !== ChannelProductStatus.ACTIVE) continue;
 
         const invItem = await InventoryItem.findOne({
           organizationId: conn.organizationId,
           canonicalVariantId: variant._id,
         });
+
+        // Respect unpushed Master Catalog changes (e.g. Safe CSV mode) until explicitly pushed via Sync buttons
+        if (invItem?.isDataChanged || variant?.isDataChanged || chProd.syncStatus === SyncStatus.OUT_OF_SYNC) {
+          continue;
+        }
 
         const currentStock = invItem?.availableToAllocate ?? 0;
         const basePrice = typeof variant.retailPrice === 'number' && variant.retailPrice > 0 ? variant.retailPrice : 0;

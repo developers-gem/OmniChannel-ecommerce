@@ -1304,35 +1304,35 @@ export class EbayService {
     if (!listingId && !sku) return { success: false, error: 'Missing listingId or sku' };
 
     const resolvedCurrency = currency || (siteId === '3' ? 'GBP' : (siteId === '77' ? 'EUR' : 'USD'));
+    const isNumericItemId = Boolean(listingId && /^\d+$/.test(listingId.trim()));
 
-    // Construct inventory status XML.
-    // If listingId is a standard eBay numeric ItemID (e.g. 110558482939), use ItemID alone to prevent SKU mismatch errors.
-    const isNumericItemId = listingId && /^\d+$/.test(listingId.trim());
+    const sendReviseRequest = async (includeBothIds: boolean): Promise<{ success: boolean; isEnded?: boolean; error?: string; errCode?: string }> => {
+      let itemXml = '<InventoryStatus>';
+      if (isNumericItemId) {
+        itemXml += `<ItemID>${listingId!.trim()}</ItemID>`;
+        if (includeBothIds && sku) {
+          itemXml += `<SKU>${sku.trim()}</SKU>`;
+        }
+      } else if (sku) {
+        itemXml += `<SKU>${sku.trim()}</SKU>`;
+        if (listingId) itemXml += `<ItemID>${listingId.trim()}</ItemID>`;
+      } else if (listingId) {
+        itemXml += `<ItemID>${listingId.trim()}</ItemID>`;
+      }
 
-    let itemXml = '<InventoryStatus>';
-    if (isNumericItemId) {
-      itemXml += `<ItemID>${listingId.trim()}</ItemID>`;
-    } else if (sku) {
-      itemXml += `<SKU>${sku.trim()}</SKU>`;
-      if (listingId) itemXml += `<ItemID>${listingId.trim()}</ItemID>`;
-    } else if (listingId) {
-      itemXml += `<ItemID>${listingId.trim()}</ItemID>`;
-    }
+      if (typeof quantity === 'number') {
+        itemXml += `<Quantity>${Math.max(0, quantity)}</Quantity>`;
+      }
+      if (typeof price === 'number' && price > 0) {
+        itemXml += `<StartPrice currencyID="${resolvedCurrency}">${price.toFixed(2)}</StartPrice>`;
+      }
+      itemXml += '</InventoryStatus>';
 
-    if (typeof quantity === 'number') {
-      itemXml += `<Quantity>${Math.max(0, quantity)}</Quantity>`;
-    }
-    if (typeof price === 'number' && price > 0) {
-      itemXml += `<StartPrice currencyID="${resolvedCurrency}">${price.toFixed(2)}</StartPrice>`;
-    }
-    itemXml += '</InventoryStatus>';
-
-    const xmlRequest = `<?xml version="1.0" encoding="utf-8"?>
+      const xmlRequest = `<?xml version="1.0" encoding="utf-8"?>
 <ReviseInventoryStatusRequest xmlns="urn:ebay:apis:eBLBaseComponents">
   ${itemXml}
 </ReviseInventoryStatusRequest>`;
 
-    try {
       const response = await axios.post(endpoint, xmlRequest, {
         headers: {
           'X-EBAY-API-CALL-NAME': 'ReviseInventoryStatus',
@@ -1347,7 +1347,6 @@ export class EbayService {
       const xml = response.data;
       if (typeof xml === 'string') {
         if (xml.includes('<Ack>Success</Ack>') || xml.includes('<Ack>Warning</Ack>')) {
-          logger.info(`[eBay Trading API] Successfully revised inventory status for SKU ${sku || 'N/A'} (ItemID: ${listingId || 'N/A'}, Qty: ${quantity}, Price: ${price} ${resolvedCurrency})`);
           return { success: true };
         }
 
@@ -1360,14 +1359,159 @@ export class EbayService {
           errCode === '1047' ||
           errCode === '17' ||
           /not allowed to revise an ended item|auction has (?:already )?been closed|listing is not active|ended|deleted/i.test(errMsg);
-        logger.warn(`[eBay Trading API] ReviseInventoryStatus rejected for ItemID ${listingId || 'N/A'} (SKU ${sku || 'N/A'}, Code ${errCode || 'N/A'}): ${errMsg}`);
-        return { success: false, isEnded, error: errMsg };
+        return { success: false, isEnded, error: errMsg, errCode };
       }
       return { success: false, error: 'Empty or non-string Trading API response' };
+    };
+
+    try {
+      let result = await sendReviseRequest(false);
+      // Multi-variation listings require both ItemID and SKU; retry with both if Trading API asks for SKU/variation
+      if (!result.success && !result.isEnded && isNumericItemId && sku && /sku|variation/i.test(result.error || '')) {
+        result = await sendReviseRequest(true);
+      }
+
+      if (result.success) {
+        logger.info(`[eBay Trading API] Successfully revised inventory status for SKU ${sku || 'N/A'} (ItemID: ${listingId || 'N/A'}, Qty: ${quantity}, Price: ${price} ${resolvedCurrency})`);
+        return { success: true };
+      }
+
+      logger.warn(`[eBay Trading API] ReviseInventoryStatus rejected for ItemID ${listingId || 'N/A'} (SKU ${sku || 'N/A'}, Code ${result.errCode || 'N/A'}): ${result.error}`);
+      return { success: false, isEnded: result.isEnded, error: result.error };
     } catch (err: any) {
       logger.warn(`[eBay Trading API] ReviseInventoryStatus network error for SKU ${sku || 'N/A'}: ${err.message}`);
       return { success: false, error: err.message };
     }
+  }
+
+  /**
+   * Update catalog details (title, description, images) on a live eBay listing
+   * via Trading API ReviseFixedPriceItem (with ReviseItem / REST fallback).
+   */
+  static async reviseTradingItemDetails(
+    host: string,
+    token: string,
+    params: {
+      listingId?: string;
+      sku?: string;
+      title?: string;
+      description?: string;
+      images?: string[];
+      brand?: string;
+      category?: string;
+      marketplaceId?: string;
+      siteId?: string;
+    }
+  ): Promise<{ success: boolean; listingId?: string; isEnded?: boolean; error?: string }> {
+    const { listingId, sku, title, description, images, brand, category, marketplaceId = 'EBAY_GB', siteId } = params;
+    const resolved = this.resolveMarketplace(marketplaceId);
+    const activeSiteId = siteId || resolved.siteId;
+    const isSandbox = host.includes('sandbox');
+    const endpoint = isSandbox
+      ? 'https://api.sandbox.ebay.com/ws/api.dll'
+      : 'https://api.ebay.com/ws/api.dll';
+
+    const escapeXml = (val: string) =>
+      String(val || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&apos;');
+
+    const cleanTitle = title ? title.trim().slice(0, 80) : undefined;
+    const validImages = (images || []).filter((u) => typeof u === 'string' && u.startsWith('http')).slice(0, 12);
+
+    if (listingId && /^\d+$/.test(listingId.trim())) {
+      const callTradingRevise = async (callName: 'ReviseFixedPriceItem' | 'ReviseItem') => {
+        let itemBody = `<ItemID>${listingId.trim()}</ItemID>`;
+        if (cleanTitle) itemBody += `<Title>${escapeXml(cleanTitle)}</Title>`;
+        if (description) itemBody += `<Description>${escapeXml(description)}</Description>`;
+        if (validImages.length > 0) {
+          itemBody += `<PictureDetails>${validImages.map((u) => `<PictureURL>${escapeXml(u)}</PictureURL>`).join('')}</PictureDetails>`;
+        }
+
+        const xmlRequest = `<?xml version="1.0" encoding="utf-8"?>
+<${callName}Request xmlns="urn:ebay:apis:eBLBaseComponents">
+  <Item>${itemBody}</Item>
+</${callName}Request>`;
+
+        const response = await axios.post(endpoint, xmlRequest, {
+          headers: {
+            'X-EBAY-API-CALL-NAME': callName,
+            'X-EBAY-API-COMPATIBILITY-LEVEL': '967',
+            'X-EBAY-API-SITEID': activeSiteId,
+            'X-EBAY-API-IAF-TOKEN': token.trim(),
+            'Content-Type': 'text/xml; charset=utf-8',
+          },
+          timeout: 20000,
+        });
+
+        const xml = response.data;
+        if (typeof xml === 'string') {
+          if (xml.includes('<Ack>Success</Ack>') || xml.includes('<Ack>Warning</Ack>')) {
+            return { success: true };
+          }
+          const match = xml.match(/<LongMessage>(.*?)<\/LongMessage>/i) || xml.match(/<ShortMessage>(.*?)<\/ShortMessage>/i);
+          const errMsg = match ? match[1] : `${callName} failed`;
+          const codeMatch = xml.match(/<ErrorCode>(.*?)<\/ErrorCode>/i);
+          const errCode = codeMatch ? codeMatch[1].trim() : '';
+          const isEnded =
+            errCode === '291' ||
+            errCode === '1047' ||
+            errCode === '17' ||
+            /not allowed to revise an ended item|auction has (?:already )?been closed|listing is not active|ended|deleted/i.test(errMsg);
+          return { success: false, isEnded, error: errMsg };
+        }
+        return { success: false, error: 'Empty Trading API response' };
+      };
+
+      try {
+        let res = await callTradingRevise('ReviseFixedPriceItem');
+        if (!res.success && !res.isEnded && /fixed price|reviseitem/i.test(res.error || '')) {
+          res = await callTradingRevise('ReviseItem');
+        }
+        if (res.success) {
+          logger.info(`[eBay Trading API] Updated catalog details for ItemID ${listingId} (${cleanTitle || sku || 'N/A'})`);
+          return { success: true, listingId };
+        }
+        if (res.isEnded) {
+          return { success: false, listingId, isEnded: true, error: res.error };
+        }
+      } catch (err: any) {
+        logger.warn(`[eBay Trading API] Catalog revision failed for ItemID ${listingId}: ${err.message}`);
+      }
+    }
+
+    // Fallback to REST inventory item update (only if inventory_item already exists, preserving availability/condition)
+    if (sku) {
+      try {
+        const client = this.getClient(host, token, resolved.locale);
+        const existingRes = await client.get(`/sell/inventory/v1/inventory_item/${encodeURIComponent(sku)}`);
+        const existing = existingRes.data || {};
+        const aspects = this.resolveAspects(cleanTitle || sku, brand, existing.product?.aspects, category);
+        await client.put(`/sell/inventory/v1/inventory_item/${encodeURIComponent(sku)}`, {
+          ...existing,
+          locale: existing.locale || resolved.locale,
+          condition: existing.condition || 'NEW',
+          product: {
+            ...(existing.product || {}),
+            ...(cleanTitle ? { title: cleanTitle } : {}),
+            ...(description ? { description } : {}),
+            ...(validImages.length > 0 ? { imageUrls: validImages } : {}),
+            aspects,
+          },
+        });
+        logger.info(`[eBay REST API] Updated inventory_item catalog details for SKU ${sku}`);
+        return { success: true, listingId };
+      } catch (restErr: any) {
+        const errMsg = this.formatEbayError(restErr);
+        logger.warn(`[eBay REST API] Catalog update failed for SKU ${sku}: ${errMsg}`);
+        return { success: false, listingId, error: errMsg };
+      }
+    }
+
+    return { success: false, listingId, error: 'Missing listingId or sku for eBay catalog update' };
   }
 
   /**
@@ -1422,39 +1566,65 @@ export class EbayService {
     // 2. Fall back to REST Inventory API if Trading API didn't succeed
     try {
       const client = this.getClient(host, token, resolved.locale);
+      let restSucceeded = false;
+      let lastRestError = '';
+
       if (effectiveQuantity !== undefined) {
-        await client.put(`/sell/inventory/v1/inventory_item/${encodeURIComponent(sku)}`, {
-          availability: {
-            shipToLocationAvailability: {
-              quantity: Math.max(0, effectiveQuantity),
-            },
-          },
-        }).catch((e: any) => {
-          logger.warn(`REST inventory quantity update returned: ${e.response?.data?.errors?.[0]?.message || e.message}`);
-        });
+        try {
+          const existingInvRes = await client.get(`/sell/inventory/v1/inventory_item/${encodeURIComponent(sku)}`).catch(() => null);
+          const existingInv = existingInvRes?.data;
+          if (existingInv) {
+            await client.put(`/sell/inventory/v1/inventory_item/${encodeURIComponent(sku)}`, {
+              ...existingInv,
+              availability: {
+                ...(existingInv.availability || {}),
+                shipToLocationAvailability: {
+                  ...(existingInv.availability?.shipToLocationAvailability || {}),
+                  quantity: Math.max(0, effectiveQuantity),
+                },
+              },
+            });
+            restSucceeded = true;
+          }
+        } catch (e: any) {
+          lastRestError = this.formatEbayError(e);
+          logger.warn(`REST inventory quantity update returned: ${lastRestError}`);
+        }
       }
 
-      if (effectivePrice !== undefined) {
-        const offRes = await client.get(`/sell/inventory/v1/offer?sku=${encodeURIComponent(sku)}`).catch(() => null);
-        const offers = offRes?.data?.offers || [];
-        const match = offers.find((o: any) => o.marketplaceId === resolved.marketplaceId) || offers[0];
-        if (match?.offerId) {
-          await client.put(`/sell/inventory/v1/offer/${match.offerId}`, {
-            pricingSummary: {
+      const offRes = await client.get(`/sell/inventory/v1/offer?sku=${encodeURIComponent(sku)}`).catch(() => null);
+      const offers = offRes?.data?.offers || [];
+      const match = offers.find((o: any) => o.marketplaceId === resolved.marketplaceId) || offers[0];
+      if (match?.offerId && match.status === 'PUBLISHED') {
+        try {
+          const { offerId: _offerId, status: _status, listing: _listing, ...editableOffer } = match;
+          const updatedOfferPayload: any = {
+            ...editableOffer,
+            availableQuantity: effectiveQuantity !== undefined ? Math.max(0, effectiveQuantity) : match.availableQuantity,
+          };
+          if (effectivePrice !== undefined) {
+            updatedOfferPayload.pricingSummary = {
+              ...(match.pricingSummary || {}),
               price: {
                 value: effectivePrice.toFixed(2),
                 currency: activeCurrency,
               },
-            },
-            availableQuantity: effectiveQuantity !== undefined ? effectiveQuantity : match.availableQuantity,
-          }).catch((e: any) => {
-            logger.warn(`REST offer price update returned: ${e.response?.data?.errors?.[0]?.message || e.message}`);
-          });
-
-          if (match.status !== 'PUBLISHED') {
-            await client.post(`/sell/inventory/v1/offer/${match.offerId}/publish`).catch(() => {});
+            };
           }
+          await client.put(`/sell/inventory/v1/offer/${match.offerId}`, updatedOfferPayload);
+          restSucceeded = true;
+        } catch (e: any) {
+          lastRestError = this.formatEbayError(e);
+          logger.warn(`REST offer update returned: ${lastRestError}`);
         }
+      }
+
+      if (!restSucceeded) {
+        return {
+          success: false,
+          listingId,
+          error: lastRestError || `Could not update price or inventory on eBay for SKU ${sku}`,
+        };
       }
 
       return { success: true, listingId };

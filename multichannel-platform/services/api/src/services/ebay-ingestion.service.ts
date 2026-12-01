@@ -152,6 +152,8 @@ export class EbayIngestionService {
       };
     }
 
+    const wasOutOfSync = Boolean(channelProduct && channelProduct.syncStatus === SyncStatus.OUT_OF_SYNC);
+
     const isLiveActive = Boolean(
       ebayItem.isPublished === true ||
       ebayItem.offerStatus === 'PUBLISHED' ||
@@ -171,7 +173,7 @@ export class EbayIngestionService {
       price,
       inventoryQuantity: quantity,
       status: isLiveActive ? ChannelProductStatus.ACTIVE : ChannelProductStatus.ENDED,
-      syncStatus: isLiveActive ? SyncStatus.SYNCED : SyncStatus.OUT_OF_SYNC,
+      syncStatus: !isLiveActive || wasOutOfSync ? SyncStatus.OUT_OF_SYNC : SyncStatus.SYNCED,
       lastSyncedAt: new Date(),
       rawPayload: {
         ebayItem: ebayItem.raw || ebayItem,
@@ -246,8 +248,8 @@ export class EbayIngestionService {
       });
       isNewProduct = true;
       logger.info(`[eBay Ingestion] Created new CanonicalProduct "${title}" (SKU: ${cleanSku})`);
-    } else {
-      // Sync description, or images if canonical product had empty fields
+    } else if (!wasOutOfSync) {
+      // Sync description, or images if canonical product had empty fields (skip when local changes await push)
       let canonicalChanged = false;
       // Preserve Master Base Retail Price. Do not overwrite existing platform base price with eBay store price.
       if ((!canonicalProduct.defaultRetailPrice || canonicalProduct.defaultRetailPrice <= 0) && price > 0) {
@@ -295,7 +297,7 @@ export class EbayIngestionService {
       });
       isNewVariant = true;
       logger.info(`[eBay Ingestion] Created ProductVariant for SKU ${cleanSku}`);
-    } else {
+    } else if (!variant.isDataChanged && !wasOutOfSync) {
       let varChanged = false;
       // Preserve Variant Base Retail Price. Do not overwrite existing platform base price with eBay store price.
       if ((!variant.retailPrice || variant.retailPrice <= 0) && price > 0) {
@@ -340,8 +342,8 @@ export class EbayIngestionService {
           reason: `Ingested from eBay item ${listingId || cleanSku}`,
         });
       }
-    } else {
-      // Update inventory level if changed
+    } else if (!invItem.isDataChanged && !variant.isDataChanged && !wasOutOfSync) {
+      // Update inventory level if changed (skip if Master Catalog has unpushed edits)
       if (invItem.trackedStock !== quantity) {
         const diff = quantity - invItem.trackedStock;
         const prevStock = invItem.trackedStock;
@@ -367,6 +369,9 @@ export class EbayIngestionService {
           changesSummary: `Stock level updated from ${prevStock} to ${quantity}`,
         });
       }
+    } else if (channelProduct && channelProduct.syncStatus !== SyncStatus.OUT_OF_SYNC && isLiveActive) {
+      channelProduct.syncStatus = SyncStatus.OUT_OF_SYNC;
+      await channelProduct.save();
     }
 
     // 5. Establish unique ProductMapping

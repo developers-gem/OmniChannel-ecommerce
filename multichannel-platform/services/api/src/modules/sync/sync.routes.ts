@@ -9,6 +9,7 @@ router.use(requireAuth);
 router.use(enforceTenantIsolation);
 
 router.get('/jobs', SyncController.listJobs);
+router.get('/jobs/:id', SyncController.getJobById);
 router.post('/trigger', SyncController.triggerSync);
 router.post('/import-to-canonical', SyncController.importToCanonical);
 router.post('/reconcile-ebay', SyncController.reconcileEbay);

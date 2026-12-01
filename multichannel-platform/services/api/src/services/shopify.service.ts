@@ -128,6 +128,21 @@ export class ShopifyService {
   }
 
   /**
+   * Fetch inventory_item_id for a Shopify variant if missing from stored rawPayload
+   */
+  static async getVariantInventoryItemId(domain: string, token: string, variantId: string): Promise<string | null> {
+    try {
+      const client = this.getClient(domain, token);
+      const res = await client.get(`/variants/${variantId}.json`);
+      const invItemId = res.data?.variant?.inventory_item_id;
+      return invItemId ? String(invItemId) : null;
+    } catch (error: any) {
+      logger.debug(`Could not fetch inventory_item_id for Shopify variant ${variantId}: ${error.message}`);
+      return null;
+    }
+  }
+
+  /**
    * Set inventory quantity for an inventory item on Shopify
    */
   static async setInventoryLevel(
@@ -549,31 +564,40 @@ export class ShopifyService {
       });
       logger.info(`Auto-created Canonical Product "${canonicalProduct.title}" (SKU: ${cleanPrimarySku}) from Shopify`);
     } else {
-      // Sync incoming Shopify updates to existing Canonical Product
-      if (shopifyProduct.title && shopifyProduct.title.trim()) {
-        canonicalProduct.title = shopifyProduct.title.trim();
+      const hasOutOfSyncChannel = existingChannelProducts.some((cp: any) => cp.syncStatus === SyncStatus.OUT_OF_SYNC);
+      const hasDirtyVariant = await ProductVariant.exists({
+        organizationId,
+        canonicalProductId: canonicalProduct._id,
+        isDataChanged: true,
+      });
+
+      // Preserve Master Catalog fields when local edits (e.g. CSV upload) are waiting to be pushed
+      if (!hasOutOfSyncChannel && !hasDirtyVariant) {
+        if (shopifyProduct.title && shopifyProduct.title.trim()) {
+          canonicalProduct.title = shopifyProduct.title.trim();
+        }
+        if (shopifyProduct.body_html !== undefined) {
+          canonicalProduct.description = shopifyProduct.body_html;
+        }
+        if (shopifyProduct.vendor) {
+          canonicalProduct.brand = shopifyProduct.vendor;
+        }
+        if (shopifyProduct.product_type) {
+          canonicalProduct.category = shopifyProduct.product_type;
+        }
+        // Preserve Master Base Retail Price. Do not overwrite existing platform base price with Shopify store price.
+        if ((!canonicalProduct.defaultRetailPrice || canonicalProduct.defaultRetailPrice <= 0) && variants[0]?.price) {
+          canonicalProduct.defaultRetailPrice = parseFloat(variants[0].price) || 0;
+        }
+        if (images.length > 0) {
+          canonicalProduct.images = images;
+        }
+        if (tags.length > 0) {
+          canonicalProduct.tags = tags;
+        }
+        canonicalProduct.totalVariants = variants.length || canonicalProduct.totalVariants;
+        await canonicalProduct.save();
       }
-      if (shopifyProduct.body_html !== undefined) {
-        canonicalProduct.description = shopifyProduct.body_html;
-      }
-      if (shopifyProduct.vendor) {
-        canonicalProduct.brand = shopifyProduct.vendor;
-      }
-      if (shopifyProduct.product_type) {
-        canonicalProduct.category = shopifyProduct.product_type;
-      }
-      // Preserve Master Base Retail Price. Do not overwrite existing platform base price with Shopify store price.
-      if ((!canonicalProduct.defaultRetailPrice || canonicalProduct.defaultRetailPrice <= 0) && variants[0]?.price) {
-        canonicalProduct.defaultRetailPrice = parseFloat(variants[0].price) || 0;
-      }
-      if (images.length > 0) {
-        canonicalProduct.images = images;
-      }
-      if (tags.length > 0) {
-        canonicalProduct.tags = tags;
-      }
-      canonicalProduct.totalVariants = variants.length || canonicalProduct.totalVariants;
-      await canonicalProduct.save();
     }
 
     // 3. Process each variant
@@ -584,35 +608,14 @@ export class ShopifyService {
       const qty = typeof v.inventory_quantity === 'number' ? v.inventory_quantity : 0;
       const vSku = ((v.sku && v.sku.trim()) || `SHOPIFY-${v.id}`).toUpperCase();
 
-      // Upsert ChannelProduct
-      const channelProd = await ChannelProduct.findOneAndUpdate(
-        {
-          organizationId,
-          channelConnectionId: connection._id,
-          externalProductId: productId,
-          externalVariantId: variantId,
-        },
-        {
-          channelType: ChannelType.SHOPIFY,
-          title: `${shopifyProduct.title}${variants.length > 1 && v.title && v.title !== 'Default Title' ? ` - ${v.title}` : ''}`,
-          sku: vSku,
-          barcode: v.barcode || '',
-          price,
-          inventoryQuantity: qty,
-          status: ChannelProductStatus.ACTIVE,
-          syncStatus: SyncStatus.SYNCED,
-          lastSyncedAt: new Date(),
-          rawPayload: { product: shopifyProduct, variant: v },
-        },
-        { upsert: true, new: true }
+      const existingChProd = existingChannelProducts.find(
+        (cp: any) => String(cp.externalVariantId) === variantId || cp.sku === vSku
       );
-
-      // Upsert ProductVariant on CanonicalProduct
       let canonicalVariant: any = null;
-      if (channelProd) {
+      if (existingChProd) {
         const varMapping = await ProductMapping.findOne({
           organizationId,
-          channelProductId: channelProd._id,
+          channelProductId: existingChProd._id,
         });
         if (varMapping?.canonicalVariantId) {
           canonicalVariant = await ProductVariant.findOne({
@@ -641,6 +644,42 @@ export class ShopifyService {
         }
       }
 
+      const existingInv = canonicalVariant
+        ? await InventoryItem.findOne({
+            organizationId,
+            canonicalVariantId: canonicalVariant._id,
+          })
+        : null;
+
+      const hasPendingLocalChanges = Boolean(
+        canonicalVariant?.isDataChanged ||
+        existingInv?.isDataChanged ||
+        existingChProd?.syncStatus === SyncStatus.OUT_OF_SYNC
+      );
+
+      // Upsert ChannelProduct
+      const channelProd = await ChannelProduct.findOneAndUpdate(
+        {
+          organizationId,
+          channelConnectionId: connection._id,
+          externalProductId: productId,
+          externalVariantId: variantId,
+        },
+        {
+          channelType: ChannelType.SHOPIFY,
+          title: `${shopifyProduct.title}${variants.length > 1 && v.title && v.title !== 'Default Title' ? ` - ${v.title}` : ''}`,
+          sku: vSku,
+          barcode: v.barcode || '',
+          price,
+          inventoryQuantity: qty,
+          status: ChannelProductStatus.ACTIVE,
+          syncStatus: hasPendingLocalChanges ? SyncStatus.OUT_OF_SYNC : SyncStatus.SYNCED,
+          lastSyncedAt: new Date(),
+          rawPayload: { product: shopifyProduct, variant: v },
+        },
+        { upsert: true, new: true }
+      );
+
       if (!canonicalVariant) {
         canonicalVariant = await ProductVariant.create({
           organizationId,
@@ -653,7 +692,7 @@ export class ShopifyService {
           costPrice: 0,
           weight: typeof v.weight === 'number' ? v.weight : 0,
         });
-      } else {
+      } else if (!hasPendingLocalChanges) {
         // Synchronize updated properties from Shopify to Canonical Variant
         // Preserve Variant Base Retail Price. Do not overwrite existing platform base price with Shopify store price.
         if ((!canonicalVariant.retailPrice || canonicalVariant.retailPrice <= 0) && price > 0) {
@@ -665,20 +704,27 @@ export class ShopifyService {
         await canonicalVariant.save();
       }
 
-      // Upsert InventoryItem
-      await InventoryItem.findOneAndUpdate(
-        {
-          organizationId,
-          canonicalVariantId: canonicalVariant._id,
-        },
-        {
-          sku: canonicalVariant.sku,
-          trackedStock: qty,
-          availableToAllocate: Math.max(0, qty),
-          reorderPoint: 5,
-        },
-        { upsert: true, new: true }
-      );
+      // Upsert InventoryItem ONLY if missing or no local Master Catalog changes are pending
+      if (!existingInv) {
+        await InventoryItem.findOneAndUpdate(
+          {
+            organizationId,
+            canonicalVariantId: canonicalVariant._id,
+          },
+          {
+            sku: canonicalVariant.sku,
+            trackedStock: qty,
+            availableToAllocate: Math.max(0, qty),
+            reorderPoint: 5,
+          },
+          { upsert: true, new: true }
+        );
+      } else if (!hasPendingLocalChanges) {
+        existingInv.sku = canonicalVariant.sku;
+        existingInv.trackedStock = qty;
+        existingInv.availableToAllocate = Math.max(0, qty - (existingInv.reservedStock || 0) - (existingInv.safetyStock || 0));
+        await existingInv.save();
+      }
 
 
       // Create / update ProductMapping

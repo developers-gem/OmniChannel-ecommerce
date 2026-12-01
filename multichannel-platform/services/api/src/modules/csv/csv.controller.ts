@@ -11,7 +11,19 @@ import {
   ChannelProduct,
   ProductMapping,
 } from '../../database/models';
-import { CsvJobStatus, InventoryChangeType, MappingConfidence, MappingStatus, ProductStatus } from '@multichannel/shared';
+import {
+  ChannelProductStatus,
+  ChannelStatus,
+  ChannelType,
+  CsvJobStatus,
+  InventoryChangeType,
+  MappingConfidence,
+  MappingStatus,
+  ProductStatus,
+  SyncStatus,
+} from '@multichannel/shared';
+import { ShopifyService } from '../../services/shopify.service';
+import { EbayService } from '../../services/ebay.service';
 import { logger } from '../../utils/logger';
 
 // Prevent spreadsheet formula injection (=, +, -, @)
@@ -407,6 +419,255 @@ async function computeDifferentialComparison(
 }
 
 export class CsvController {
+  /**
+   * Push updated Master Catalog fields, prices, and inventory levels to active mapped channels.
+   * Preserves ENDED tombstones and keeps isDataChanged/OUT_OF_SYNC if any store fails.
+   */
+  private static async syncUpdatedVariantToChannels(params: {
+    tenantId: any;
+    canonicalProd: any;
+    variant: any;
+    inv: any;
+    stockChanged: boolean;
+    priceOrShippingChanged: boolean;
+    catalogMetadataChanged: boolean;
+  }): Promise<{ syncedStores: number; failures: Array<{ sku: string; channel: string; error: string }> }> {
+    const {
+      tenantId,
+      canonicalProd,
+      variant,
+      inv,
+      stockChanged,
+      priceOrShippingChanged,
+      catalogMetadataChanged,
+    } = params;
+
+    if (!variant?._id || (!stockChanged && !priceOrShippingChanged && !catalogMetadataChanged)) {
+      return { syncedStores: 0, failures: [] };
+    }
+
+    const mappings = await ProductMapping.find({
+      organizationId: tenantId,
+      canonicalVariantId: variant._id,
+      status: MappingStatus.MAPPED,
+    })
+      .populate('channelConnectionId')
+      .populate('channelProductId');
+
+    let syncedStores = 0;
+    const failures: Array<{ sku: string; channel: string; error: string }> = [];
+    const targetStock = Math.max(0, inv?.availableToAllocate ?? inv?.trackedStock ?? 0);
+    const imageUrls = (canonicalProd?.images || [])
+      .map((img: any) => (typeof img === 'string' ? img : img?.url))
+      .filter((u: any) => typeof u === 'string' && u.startsWith('http'));
+
+    for (const mapping of mappings) {
+      const conn: any = mapping.channelConnectionId;
+      const chProd: any = mapping.channelProductId;
+      if (!conn || conn.status !== ChannelStatus.ACTIVE || !chProd || chProd.status === ChannelProductStatus.ENDED) {
+        continue;
+      }
+
+      const defaultFee =
+        conn.channelType === ChannelType.EBAY ? 15 : conn.channelType === ChannelType.SHOPIFY ? 5 : 10;
+      const feePercent =
+        mapping.priceModifier?.type === 'PERCENTAGE' && typeof mapping.priceModifier?.value === 'number'
+          ? mapping.priceModifier.value
+          : typeof conn.config?.markupPercent === 'number'
+          ? conn.config.markupPercent
+          : defaultFee;
+
+      const basePrice =
+        typeof variant.retailPrice === 'number' && variant.retailPrice > 0
+          ? variant.retailPrice
+          : Number(canonicalProd?.defaultRetailPrice ?? 0);
+      const shipCharge =
+        typeof variant.shippingCharge === 'number' && variant.shippingCharge >= 0
+          ? variant.shippingCharge
+          : Number(canonicalProd?.shippingCharge ?? 0);
+      const combinedPrice = basePrice + shipCharge;
+      const computedPrice =
+        feePercent > 0 ? Math.round(combinedPrice * (1 + feePercent / 100) * 100) / 100 : combinedPrice;
+      const finalStorePrice = Math.max(
+        conn.channelType === ChannelType.EBAY ? 0.99 : 0.01,
+        Number(computedPrice.toFixed(2))
+      );
+
+      let channelOk = true;
+      let errMessage = '';
+
+      if (conn.channelType === ChannelType.SHOPIFY) {
+        try {
+          const { domain, token } = ShopifyService.getCredentials(conn);
+
+          if (catalogMetadataChanged && chProd.externalProductId && canonicalProd) {
+            await ShopifyService.updateProduct(domain, token, chProd.externalProductId, {
+              title: canonicalProd.title,
+              description: canonicalProd.description,
+              brand: canonicalProd.brand,
+              category: canonicalProd.category,
+              tags: canonicalProd.tags,
+              images: imageUrls,
+            });
+            chProd.title = canonicalProd.title;
+          }
+
+          if (stockChanged && mapping.syncInventory) {
+            let invItemId = chProd.rawPayload?.variant?.inventory_item_id;
+            if (!invItemId && chProd.externalVariantId) {
+              invItemId = await ShopifyService.getVariantInventoryItemId(domain, token, chProd.externalVariantId);
+              if (invItemId) {
+                chProd.rawPayload = {
+                  ...(chProd.rawPayload || {}),
+                  variant: { ...(chProd.rawPayload?.variant || {}), inventory_item_id: invItemId },
+                };
+              }
+            }
+            if (invItemId) {
+              const ok = await ShopifyService.setInventoryLevel(domain, token, String(invItemId), targetStock);
+              if (ok) {
+                chProd.inventoryQuantity = targetStock;
+              } else {
+                channelOk = false;
+                errMessage = 'Shopify inventory level update failed';
+              }
+            } else {
+              channelOk = false;
+              errMessage = 'Missing Shopify inventory_item_id';
+            }
+          }
+
+          if (priceOrShippingChanged && mapping.syncPrice && chProd.externalVariantId) {
+            const ok = await ShopifyService.updateVariantPrice(domain, token, chProd.externalVariantId, finalStorePrice);
+            if (ok) {
+              chProd.price = finalStorePrice;
+            } else {
+              channelOk = false;
+              errMessage = errMessage || 'Shopify variant price update failed';
+            }
+          }
+        } catch (shErr: any) {
+          channelOk = false;
+          errMessage = shErr.message || 'Shopify push failed';
+        }
+      } else if (conn.channelType === ChannelType.EBAY && chProd.sku) {
+        try {
+          const { host, token } = await EbayService.getValidCredentials(conn);
+          const { marketplaceId, currency, siteId } = EbayService.resolveMarketplace(conn);
+          const existingListingId =
+            chProd.externalListingId ||
+            (chProd.externalProductId && /^\d+$/.test(chProd.externalProductId) ? chProd.externalProductId : undefined);
+
+          if (catalogMetadataChanged && canonicalProd) {
+            const catRes = await EbayService.reviseTradingItemDetails(host, token, {
+              listingId: existingListingId,
+              sku: chProd.sku,
+              title: canonicalProd.title,
+              description: canonicalProd.description,
+              images: imageUrls,
+              brand: canonicalProd.brand,
+              category: canonicalProd.category,
+              marketplaceId,
+              siteId,
+            });
+            if (catRes.isEnded) {
+              chProd.status = ChannelProductStatus.ENDED;
+              chProd.syncStatus = SyncStatus.OUT_OF_SYNC;
+              await chProd.save();
+              mapping.status = MappingStatus.UNMAPPED;
+              mapping.unmappedAt = new Date();
+              mapping.unmappedReason = 'Listing ended on eBay';
+              await mapping.save();
+              continue;
+            }
+            if (catRes.success) {
+              chProd.title = canonicalProd.title;
+            } else {
+              channelOk = false;
+              errMessage = catRes.error || 'eBay catalog update failed';
+            }
+          }
+
+          const pushStock = stockChanged && mapping.syncInventory;
+          const pushPrice = priceOrShippingChanged && mapping.syncPrice;
+          if (pushStock || pushPrice) {
+            const invPriceRes = await EbayService.updatePriceAndInventory(host, token, {
+              sku: chProd.sku,
+              listingId: existingListingId,
+              quantity: pushStock ? targetStock : undefined,
+              price: pushPrice ? finalStorePrice : undefined,
+              marketplaceId,
+              currency,
+              siteId,
+            });
+            if (invPriceRes.isEnded) {
+              chProd.status = ChannelProductStatus.ENDED;
+              chProd.syncStatus = SyncStatus.OUT_OF_SYNC;
+              await chProd.save();
+              mapping.status = MappingStatus.UNMAPPED;
+              mapping.unmappedAt = new Date();
+              mapping.unmappedReason = 'Listing ended on eBay';
+              await mapping.save();
+              continue;
+            }
+            if (invPriceRes.success) {
+              if (pushStock) chProd.inventoryQuantity = targetStock;
+              if (pushPrice) chProd.price = finalStorePrice;
+              if (invPriceRes.listingId) chProd.externalListingId = invPriceRes.listingId;
+            } else {
+              channelOk = false;
+              errMessage = errMessage || invPriceRes.error || 'eBay stock/price update failed';
+            }
+          }
+        } catch (ebayErr: any) {
+          channelOk = false;
+          errMessage = ebayErr.message || 'eBay push failed';
+        }
+      } else if (conn.channelType === ChannelType.CUSTOM_STORE || String(conn.channelType).toUpperCase().includes('CUSTOM')) {
+        if (catalogMetadataChanged && canonicalProd) chProd.title = canonicalProd.title;
+        if (stockChanged && mapping.syncInventory) chProd.inventoryQuantity = targetStock;
+        if (priceOrShippingChanged && mapping.syncPrice) chProd.price = finalStorePrice;
+      } else {
+        continue;
+      }
+
+      if (channelOk) {
+        chProd.syncStatus = SyncStatus.SYNCED;
+        chProd.lastSyncedAt = new Date();
+        syncedStores++;
+      } else {
+        chProd.syncStatus = SyncStatus.OUT_OF_SYNC;
+        failures.push({ sku: variant.sku, channel: conn.name || conn.channelType, error: errMessage });
+        logger.warn(`[CSV Store Sync] Failed pushing ${variant.sku} to ${conn.name}: ${errMessage}`);
+      }
+      await chProd.save();
+    }
+
+    // Clear dirty flags ONLY if every active mapped channel for this variant is now SYNCED
+    if (mappings.length > 0 && failures.length === 0) {
+      const hasAnyOutOfSync = mappings.some(
+        (m: any) =>
+          m.channelProductId &&
+          m.channelProductId.status !== ChannelProductStatus.ENDED &&
+          m.channelProductId.syncStatus === SyncStatus.OUT_OF_SYNC
+      );
+      if (!hasAnyOutOfSync) {
+        if (inv && inv.isDataChanged) {
+          inv.isDataChanged = false;
+          inv.lastSyncedAt = new Date();
+          await inv.save();
+        }
+        if (variant && variant.isDataChanged) {
+          variant.isDataChanged = false;
+          variant.lastSyncedAt = new Date();
+          await variant.save();
+        }
+      }
+    }
+
+    return { syncedStores, failures };
+  }
+
   // POST /api/v1/csv/preview - Parse raw CSV text and return columns, row count, detected mappings, differential comparison, and duplicate SKUs
   static async preview(req: Request, res: Response) {
     try {
@@ -491,6 +752,7 @@ export class CsvController {
             shippingPrice,
             stock,
             hasExplicitPrice: parsedRetail.isSpecified,
+            hasExplicitShipping: parsedShipping.isSpecified,
             hasExplicitStock: parsedStock.isSpecified,
             images,
             tags,
@@ -679,6 +941,7 @@ export class CsvController {
             shippingPrice: parsedShipping.value,
             stock: parsedStock.value,
             hasExplicitPrice: parsedRetail.isSpecified,
+            hasExplicitShipping: parsedShipping.isSpecified,
             hasExplicitStock: parsedStock.isSpecified,
             tags: getRowValue(row, 'tags', resolvedMapping),
             images: getRowValue(row, 'images', resolvedMapping),
@@ -713,6 +976,8 @@ export class CsvController {
       let bothChangedCount = 0;
       let unchangedCount = 0;
       let failedRows = 0;
+      let storeSyncedCount = 0;
+      const storeSyncFailures: Array<{ sku: string; channel: string; error: string }> = [];
       const rowErrors: any[] = [];
 
       // Duplicate SKU tracking in this batch: add ONLY the first one and skip subsequent duplicates
@@ -750,6 +1015,8 @@ export class CsvController {
           const retailPrice = parsedRetail.value;
           const shippingPrice = parsedShipping.value;
           const stock = parsedStock.value;
+          const hasExplicitShipping =
+            item.hasExplicitShipping !== undefined ? Boolean(item.hasExplicitShipping) : parsedShipping.isSpecified;
           const hasExplicitStock = item.hasExplicitStock !== undefined ? Boolean(item.hasExplicitStock) : parsedStock.isSpecified;
 
           // If row is completely blank (e.g. trailing blank lines in CSV), skip silently without failing
@@ -843,7 +1110,39 @@ export class CsvController {
             }
           }
 
+          let hasAnyRecordChange = false;
+          let stockChangedForStore = false;
+          let priceOrShippingChangedForStore = false;
+          let catalogMetadataChangedForStore = false;
+          let invDocForStore: any = null;
+
           if (variant || canonicalProd) {
+            // Capture pre-update baseline BEFORE mutating canonicalProd / variant
+            const oldPrice = Number(variant?.retailPrice ?? canonicalProd?.defaultRetailPrice ?? 0) || 0;
+            const oldShipping = Number(variant?.shippingCharge ?? canonicalProd?.shippingCharge ?? 0) || 0;
+            const oldTitle = canonicalProd?.title || variant?.title || '';
+            const oldBrand = canonicalProd?.brand || '';
+            const oldCategory = canonicalProd?.category || '';
+            const oldDescription = canonicalProd?.description || '';
+            const oldImageUrls = (canonicalProd?.images || []).map((img: any) => img?.url || '').filter(Boolean).join('|');
+            const newImageUrls = images.map((img: any) => img?.url || '').filter(Boolean).join('|');
+            const oldTags = (canonicalProd?.tags || []).join(',');
+            const newTags = tags.join(',');
+
+            const shippingChanged = hasExplicitShipping && Math.abs(shippingPrice - oldShipping) > 0.001;
+            const catalogMetadataChanged = Boolean(
+              (title && title !== oldTitle) ||
+              (brand && brand !== 'Generic' && brand !== oldBrand) ||
+              (category && category !== 'General' && category !== oldCategory) ||
+              (description && description !== oldDescription) ||
+              (images.length > 0 && newImageUrls !== oldImageUrls) ||
+              (tags.length > 0 && newTags !== oldTags)
+            );
+            const metadataChanged = catalogMetadataChanged || shippingChanged;
+
+            // Only count price as changed if a positive retailPrice differs from oldPrice
+            const priceChanged = retailPrice > 0 && Math.abs(Number((retailPrice - oldPrice).toFixed(2))) > 0.001;
+
             // Update existing product
             if (canonicalProd) {
               if (title) canonicalProd.title = title;
@@ -854,7 +1153,7 @@ export class CsvController {
               if (images.length > 0) canonicalProd.images = images;
               if (costPrice > 0) canonicalProd.defaultCostPrice = costPrice;
               if (retailPrice > 0) canonicalProd.defaultRetailPrice = retailPrice;
-              if (shippingPrice > 0) canonicalProd.shippingCharge = shippingPrice;
+              if (shippingPrice > 0 || hasExplicitShipping) canonicalProd.shippingCharge = shippingPrice;
               await canonicalProd.save();
             }
 
@@ -863,7 +1162,10 @@ export class CsvController {
               if (costPrice > 0) variant.costPrice = costPrice;
               if (retailPrice > 0) variant.retailPrice = retailPrice;
               if (barcode) variant.barcode = barcode;
-              if (shippingPrice > 0) variant.shippingCharge = shippingPrice;
+              if (shippingPrice > 0 || hasExplicitShipping) variant.shippingCharge = shippingPrice;
+              if (priceChanged || metadataChanged) {
+                variant.isDataChanged = true;
+              }
               await variant.save();
             } else if (canonicalProd) {
               variant = await ProductVariant.create({
@@ -876,6 +1178,7 @@ export class CsvController {
                 costPrice,
                 retailPrice,
                 shippingCharge: shippingPrice,
+                isDataChanged: true,
               });
             }
 
@@ -885,14 +1188,15 @@ export class CsvController {
               canonicalVariantId: variant._id,
             });
 
-            const oldPrice = Number(variant.retailPrice ?? (canonicalProd?.defaultRetailPrice ?? 0)) || 0;
             const oldStock = Number(inv?.trackedStock ?? 0);
 
-            // Only count price as changed if a positive retailPrice was explicitly provided and differs from oldPrice
-            const priceChanged = retailPrice > 0 && Math.abs(Number((retailPrice - oldPrice).toFixed(2))) > 0.001;
             // Only count stock as changed if stock was explicitly provided and differs from oldStock
             const stockDiff = hasExplicitStock ? stock - oldStock : 0;
             const stockChanged = hasExplicitStock && stockDiff !== 0;
+            hasAnyRecordChange = priceChanged || stockChanged || metadataChanged;
+            stockChangedForStore = stockChanged;
+            priceOrShippingChangedForStore = priceChanged || shippingChanged;
+            catalogMetadataChangedForStore = catalogMetadataChanged;
 
             if (priceChanged && stockChanged) {
               bothChangedCount++;
@@ -913,12 +1217,17 @@ export class CsvController {
                 reservedStock: 0,
                 safetyStock: 0,
                 availableToAllocate: stock,
+                isDataChanged: hasExplicitStock && stock > 0,
               });
             } else if (hasExplicitStock) {
               inv.trackedStock = stock;
               inv.availableToAllocate = Math.max(0, stock - (inv.reservedStock || 0) - (inv.safetyStock || 0));
+              if (stockChanged) {
+                inv.isDataChanged = true;
+              }
               await inv.save();
             }
+            invDocForStore = inv;
 
             if (stockChanged && stockDiff !== 0) {
               await InventoryMovement.create({
@@ -996,12 +1305,17 @@ export class CsvController {
             createdCount++;
           }
 
-          // Auto-link with matching channel products (eBay, etc.) to ensure instant mapping
+          // Auto-link with active matching channel products (eBay, Shopify, etc.) and mark OUT_OF_SYNC if Master Catalog changed
           const matchingChannelProducts = await ChannelProduct.find({
             organizationId: req.tenantId,
             sku,
+            status: { $ne: ChannelProductStatus.ENDED },
           });
           for (const chProd of matchingChannelProducts) {
+            if (hasAnyRecordChange && chProd.syncStatus !== SyncStatus.OUT_OF_SYNC) {
+              chProd.syncStatus = SyncStatus.OUT_OF_SYNC;
+              await chProd.save();
+            }
             await ProductMapping.findOneAndUpdate(
               {
                 organizationId: req.tenantId,
@@ -1029,6 +1343,36 @@ export class CsvController {
             );
           }
 
+          if (hasAnyRecordChange && variant?._id) {
+            const mappedChProdIds = await ProductMapping.distinct('channelProductId', {
+              organizationId: req.tenantId,
+              canonicalVariantId: variant._id,
+              status: MappingStatus.MAPPED,
+            });
+            if (mappedChProdIds.length > 0) {
+              await ChannelProduct.updateMany(
+                {
+                  _id: { $in: mappedChProdIds },
+                  organizationId: req.tenantId,
+                  status: { $ne: ChannelProductStatus.ENDED },
+                },
+                { $set: { syncStatus: SyncStatus.OUT_OF_SYNC } }
+              );
+            }
+
+            const pushOutcome = await CsvController.syncUpdatedVariantToChannels({
+              tenantId: req.tenantId,
+              canonicalProd,
+              variant,
+              inv: invDocForStore,
+              stockChanged: stockChangedForStore,
+              priceOrShippingChanged: priceOrShippingChangedForStore,
+              catalogMetadataChanged: catalogMetadataChangedForStore,
+            });
+            storeSyncedCount += pushOutcome.syncedStores;
+            storeSyncFailures.push(...pushOutcome.failures);
+          }
+
           successfulRows++;
         } catch (err: any) {
           failedRows++;
@@ -1049,7 +1393,13 @@ export class CsvController {
       importJob.completedAt = new Date();
       await importJob.save();
 
-      let message = `File processed successfully! Master Catalog updated: ${successfulRows} product${successfulRows === 1 ? '' : 's'} (${createdCount} new, ${priceOnlyCount} price updates, ${stockOnlyCount} stock updates, ${bothChangedCount} price & stock updates, ${unchangedCount} unchanged). External store listings (eBay, Shopify) were kept safe and untouched.`;
+      let message = `File processed successfully! Master Catalog updated: ${successfulRows} product${successfulRows === 1 ? '' : 's'} (${createdCount} new, ${priceOnlyCount} price updates, ${stockOnlyCount} stock updates, ${bothChangedCount} price & stock updates, ${unchangedCount} unchanged).`;
+      if (storeSyncedCount > 0) {
+        message += ` Synced ${storeSyncedCount} mapped store listing${storeSyncedCount === 1 ? '' : 's'}.`;
+      }
+      if (storeSyncFailures.length > 0) {
+        message += ` ${storeSyncFailures.length} store sync${storeSyncFailures.length === 1 ? '' : 's'} pending retry.`;
+      }
 
       if (skippedDuplicates.length > 0) {
         const dupSummary = skippedDuplicates.map(
@@ -1070,6 +1420,8 @@ export class CsvController {
           stockOnlyCount,
           bothChangedCount,
           unchangedCount,
+          storeSyncedCount,
+          storeSyncFailures,
           failedRows,
           skippedDuplicates,
           errors: rowErrors.slice(0, 20),

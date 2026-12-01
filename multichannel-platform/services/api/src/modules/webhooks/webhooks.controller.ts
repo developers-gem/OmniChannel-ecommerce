@@ -427,7 +427,7 @@ export class WebhooksController {
           canonicalVariantId: mapping.canonicalVariantId,
         });
 
-        if (item) {
+        if (item && !item.isDataChanged) {
           const previousStock = item.trackedStock;
           item.trackedStock = available;
           item.availableToAllocate = Math.max(0, available - item.reservedStock - item.safetyStock);

@@ -260,16 +260,40 @@ export default function CsvImportPage() {
       });
       return res.data || res;
     },
-    onSuccess: (data) => {
+    onSuccess: async (data) => {
       const info = data?.data || data;
       setImportResult(info);
       setError(null);
-      queryClient.invalidateQueries({ queryKey: ['csv-jobs'] });
-      queryClient.invalidateQueries({ queryKey: ['canonical-products'] });
-      queryClient.invalidateQueries({ queryKey: ['products'] });
-      queryClient.invalidateQueries({ queryKey: ['product-mappings'] });
-      queryClient.invalidateQueries({ queryKey: ['products-summary-counts'] });
-      queryClient.invalidateQueries({ queryKey: ['zero-mapped-count'] });
+
+      // Re-inspect against the updated database so the table and button reflect 0 pending changes immediately
+      try {
+        const inspectRes: any = await api.post('/csv/inspect', {
+          products: productsList,
+          mappingConfig,
+        });
+        const inspectData = inspectRes?.data || inspectRes;
+        if (inspectData?.summary) setDiffSummary(inspectData.summary);
+        if (Array.isArray(inspectData?.diffs)) setDiffsList(inspectData.diffs);
+      } catch {
+        // Ignore inspect refresh failures; caches are still invalidated below
+      }
+
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['csv-jobs'] }),
+        queryClient.invalidateQueries({ queryKey: ['canonical-products'] }),
+        queryClient.invalidateQueries({ queryKey: ['products'] }),
+        queryClient.invalidateQueries({ queryKey: ['products-summary-counts'] }),
+        queryClient.invalidateQueries({ queryKey: ['zero-mapped-count'] }),
+        queryClient.invalidateQueries({ queryKey: ['zero-mapped-products'] }),
+        queryClient.invalidateQueries({ queryKey: ['product-mappings'] }),
+        queryClient.invalidateQueries({ queryKey: ['channel-connections'] }),
+        queryClient.invalidateQueries({ queryKey: ['inventory-items'] }),
+        queryClient.invalidateQueries({ queryKey: ['inventory-movements'] }),
+        queryClient.invalidateQueries({ queryKey: ['dashboard-metrics'] }),
+        queryClient.invalidateQueries({ queryKey: ['dashboard-summary'] }),
+        queryClient.invalidateQueries({ queryKey: ['pnl-products'] }),
+        queryClient.invalidateQueries({ queryKey: ['pnl-summary'] }),
+      ]);
     },
     onError: (err: any) => {
       setError(err.message || 'CSV Import failed');
@@ -302,6 +326,8 @@ export default function CsvImportPage() {
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const selected = e.target.files?.[0];
+    // Reset input value so re-selecting a modified file with the same path always fires onChange
+    e.target.value = '';
     if (!selected) return;
 
     if (!selected.name.toLowerCase().endsWith('.csv') && selected.type !== 'text/csv') {
@@ -439,6 +465,8 @@ APP-HOOD-SAMPLE,Heavyweight Pullover Hoodie,Nordic Wear,Apparel,Fleece-lined hea
             description: editForm.description.trim(),
             retailPrice: Number(editForm.retailPrice) || 0,
             stock: Number(editForm.stock) || 0,
+            hasExplicitPrice: true,
+            hasExplicitStock: true,
             images: editForm.images.trim(),
           }
         : item
@@ -1222,20 +1250,20 @@ APP-HOOD-SAMPLE,Heavyweight Pullover Hoodie,Nordic Wear,Apparel,Fleece-lined hea
               </div>
             )}
 
-            {/* Master Catalog Safe Updation Notice */}
+            {/* Master Catalog & Connected Store Sync Notice */}
             <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 flex items-start gap-3.5 text-xs text-slate-300">
               <div className="w-8 h-8 rounded-lg bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-center text-emerald-400 shrink-0 mt-0.5">
                 <ShieldCheck className="w-4 h-4" />
               </div>
               <div className="space-y-1">
                 <h4 className="font-bold text-white flex items-center gap-2">
-                  <span>Safe Master Catalog Updation Mode</span>
+                  <span>Master Catalog &amp; Connected Store Synchronization</span>
                   <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-normal bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                    Stores Untouched
+                    Auto-Sync Mapped Stores
                   </span>
                 </h4>
                 <p className="text-slate-400 leading-relaxed text-[11px]">
-                  Clicking the button below updates your platform Master Catalog, variant pricing, and inventory tracked stock. Your external store listings (eBay, Shopify) remain <strong>completely safe and untouched</strong> until you review and push them to channels from the All Products page.
+                  Clicking the button below permanently updates your platform Master Catalog, variant pricing, and inventory tracked stock, and automatically pushes those changes to your mapped connected stores (Shopify, eBay, Custom Store).
                 </p>
               </div>
             </div>
@@ -1263,6 +1291,12 @@ APP-HOOD-SAMPLE,Heavyweight Pullover Hoodie,Nordic Wear,Apparel,Fleece-lined hea
                     <span className="text-slate-500">All SKUs ready for Master Catalog ingestion</span>
                   )}
                 </div>
+                {importResult && (
+                  <p className="mt-2 text-xs text-emerald-300 font-medium flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span>{importResult.message}</span>
+                  </p>
+                )}
               </div>
 
               <button

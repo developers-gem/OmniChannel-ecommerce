@@ -156,7 +156,38 @@ export default function ChannelsPage() {
     },
   });
 
-  // Pull external catalog into ChannelProduct
+  const invalidateChannelAndCatalogQueries = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['channel-connections'] }),
+      queryClient.invalidateQueries({ queryKey: ['canonical-products'] }),
+      queryClient.invalidateQueries({ queryKey: ['products-summary'] }),
+      queryClient.invalidateQueries({ queryKey: ['products-summary-counts'] }),
+      queryClient.invalidateQueries({ queryKey: ['product-mappings'] }),
+      queryClient.invalidateQueries({ queryKey: ['mapping-suggestions'] }),
+      queryClient.invalidateQueries({ queryKey: ['inventory-items'] }),
+      queryClient.invalidateQueries({ queryKey: ['inventory-movements'] }),
+      queryClient.invalidateQueries({ queryKey: ['sync-jobs'] }),
+    ]);
+  };
+
+  const waitForSyncJobCompletion = async (jobId?: string) => {
+    if (!jobId) return null;
+    for (let i = 0; i < 60; i++) {
+      await new Promise((r) => setTimeout(r, 800));
+      try {
+        const jobRes: any = await api.get(`/sync/jobs/${jobId}`);
+        const job = jobRes?.data || jobRes;
+        if (job?.status === 'COMPLETED' || job?.status === 'FAILED') {
+          return job;
+        }
+      } catch {
+        break;
+      }
+    }
+    return null;
+  };
+
+  // Sync Catalog: Push Master Catalog edits to store and refresh catalog mappings
   const syncMutation = useMutation({
     mutationFn: async (channelId: string) => {
       setActiveActionId(`sync-${channelId}`);
@@ -164,30 +195,38 @@ export default function ChannelsPage() {
       const res: any = await api.post('/sync/trigger', {
         channelConnectionId: channelId,
         jobType: 'CATALOG_IMPORT',
+        details: { pushCatalogUpdates: true },
       });
-      return res.data;
+      const initialJob = res?.data || res;
+      const completedJob = await waitForSyncJobCompletion(initialJob?._id);
+      return completedJob || initialJob;
     },
-    onSuccess: () => {
-      setTimeout(() => {
-        queryClient.invalidateQueries({ queryKey: ['channel-connections'] });
-        queryClient.invalidateQueries({ queryKey: ['canonical-products'] });
-        queryClient.invalidateQueries({ queryKey: ['products-summary'] });
-        queryClient.invalidateQueries({ queryKey: ['product-mappings'] });
-        queryClient.invalidateQueries({ queryKey: ['mapping-suggestions'] });
-        setActiveActionId(null);
+    onSuccess: async (job: any) => {
+      await invalidateChannelAndCatalogQueries();
+      setActiveActionId(null);
+      if (job?.status === 'FAILED') {
+        setBannerMessage({
+          type: 'error',
+          text: job?.errorMessage || 'Catalog sync failed',
+        });
+      } else {
+        const channelName = job?.details?.channelName || 'connected store';
+        const syncedItems = job?.details?.syncedItems ?? 0;
         setBannerMessage({
           type: 'success',
-          text: 'External catalog refreshed! You can now import products to Master Catalog or link them.',
+          text: `Catalog synced with ${channelName}! (${syncedItems} item${syncedItems === 1 ? '' : 's'} synchronized)`,
         });
-      }, 1500);
+      }
+      setTimeout(() => setBannerMessage(null), 7000);
     },
     onError: (err: any) => {
       setActiveActionId(null);
-      setBannerMessage({ type: 'error', text: err.message || 'Failed to sync external catalog' });
+      setBannerMessage({ type: 'error', text: err.message || 'Failed to sync catalog' });
+      setTimeout(() => setBannerMessage(null), 7000);
     },
   });
 
-  // Import all products from Shopify into Canonical / Master Catalog
+  // Import all products from store into Canonical / Master Catalog
   const importToCanonicalMutation = useMutation({
     mutationFn: async (channelId: string) => {
       setActiveActionId(`import-${channelId}`);
@@ -197,17 +236,14 @@ export default function ChannelsPage() {
       });
       return res.data;
     },
-    onSuccess: (data: any) => {
+    onSuccess: async (data: any) => {
       setActiveActionId(null);
       const info = data?.data || data;
       setBannerMessage({
         type: 'success',
         text: info?.message || 'Successfully imported all store products into Master Catalog with variants and stock!',
       });
-      queryClient.invalidateQueries({ queryKey: ['channel-connections'] });
-      queryClient.invalidateQueries({ queryKey: ['canonical-products'] });
-      queryClient.invalidateQueries({ queryKey: ['product-mappings'] });
-      queryClient.invalidateQueries({ queryKey: ['mapping-suggestions'] });
+      await invalidateChannelAndCatalogQueries();
       setTimeout(() => setBannerMessage(null), 8000);
     },
     onError: (err: any) => {
@@ -220,7 +256,7 @@ export default function ChannelsPage() {
     },
   });
 
-  // Push current inventory to Shopify
+  // Push current platform stock to the connected store
   const syncInventoryMutation = useMutation({
     mutationFn: async (channelId: string) => {
       setActiveActionId(`stock-${channelId}`);
@@ -229,25 +265,36 @@ export default function ChannelsPage() {
         channelConnectionId: channelId,
         jobType: 'INVENTORY_SYNC',
       });
-      return res.data;
+      const initialJob = res?.data || res;
+      const completedJob = await waitForSyncJobCompletion(initialJob?._id);
+      return completedJob || initialJob;
     },
-    onSuccess: () => {
+    onSuccess: async (job: any) => {
+      await invalidateChannelAndCatalogQueries();
       setActiveActionId(null);
-      setBannerMessage({
-        type: 'success',
-        text: 'Inventory sync job queued! Platform stock levels are updating on Shopify.',
-      });
-      queryClient.invalidateQueries({ queryKey: ['channel-connections'] });
-      setTimeout(() => setBannerMessage(null), 6000);
+      if (job?.status === 'FAILED') {
+        setBannerMessage({
+          type: 'error',
+          text: job?.errorMessage || 'Inventory sync failed',
+        });
+      } else {
+        const channelName = job?.details?.channelName || 'connected store';
+        const syncedItems = job?.details?.syncedItems ?? 0;
+        setBannerMessage({
+          type: 'success',
+          text: `Stock levels pushed to ${channelName}! (${syncedItems} SKU${syncedItems === 1 ? '' : 's'} updated on store)`,
+        });
+      }
+      setTimeout(() => setBannerMessage(null), 7000);
     },
     onError: (err: any) => {
       setActiveActionId(null);
       setBannerMessage({ type: 'error', text: err.message || 'Failed to sync inventory' });
-      setTimeout(() => setBannerMessage(null), 6000);
+      setTimeout(() => setBannerMessage(null), 7000);
     },
   });
 
-  // Push current prices to Shopify
+  // Push current platform prices to the connected store
   const syncPriceMutation = useMutation({
     mutationFn: async (channelId: string) => {
       setActiveActionId(`price-${channelId}`);
@@ -256,21 +303,32 @@ export default function ChannelsPage() {
         channelConnectionId: channelId,
         jobType: 'PRICE_SYNC',
       });
-      return res.data;
+      const initialJob = res?.data || res;
+      const completedJob = await waitForSyncJobCompletion(initialJob?._id);
+      return completedJob || initialJob;
     },
-    onSuccess: () => {
+    onSuccess: async (job: any) => {
+      await invalidateChannelAndCatalogQueries();
       setActiveActionId(null);
-      setBannerMessage({
-        type: 'success',
-        text: 'Price sync job queued! Master prices are being pushed to Shopify.',
-      });
-      queryClient.invalidateQueries({ queryKey: ['channel-connections'] });
-      setTimeout(() => setBannerMessage(null), 6000);
+      if (job?.status === 'FAILED') {
+        setBannerMessage({
+          type: 'error',
+          text: job?.errorMessage || 'Price sync failed',
+        });
+      } else {
+        const channelName = job?.details?.channelName || 'connected store';
+        const syncedItems = job?.details?.syncedItems ?? 0;
+        setBannerMessage({
+          type: 'success',
+          text: `Prices pushed to ${channelName}! (${syncedItems} SKU${syncedItems === 1 ? '' : 's'} updated on store)`,
+        });
+      }
+      setTimeout(() => setBannerMessage(null), 7000);
     },
     onError: (err: any) => {
       setActiveActionId(null);
       setBannerMessage({ type: 'error', text: err.message || 'Failed to sync prices' });
-      setTimeout(() => setBannerMessage(null), 6000);
+      setTimeout(() => setBannerMessage(null), 7000);
     },
   });
 
@@ -597,7 +655,7 @@ export default function ChannelsPage() {
                     onClick={() => importToCanonicalMutation.mutate(channelId)}
                     disabled={isImportRunning}
                     className="w-full flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold py-2.5 rounded-xl shadow-lg shadow-emerald-600/30 transition disabled:opacity-50"
-                    title="Convert all Shopify products into platform master products with stock & 1:1 mappings"
+                    title={`Convert all ${channel.name} store products into platform master products with stock & 1:1 mappings`}
                   >
                     <ArrowDownToLine className={`w-4 h-4 ${isImportRunning ? 'animate-bounce' : ''}`} />
                     <span>
@@ -613,7 +671,7 @@ export default function ChannelsPage() {
                       onClick={() => syncMutation.mutate(channelId)}
                       disabled={isCatalogSyncRunning}
                       className="flex items-center justify-center gap-1 bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-semibold py-2 rounded-xl border border-slate-700/60 transition disabled:opacity-50"
-                      title="Fetch latest listings from Shopify"
+                      title={`Sync catalog details with ${channel.name}`}
                     >
                       <RefreshCw className={`w-3 h-3 ${isCatalogSyncRunning ? 'animate-spin' : ''}`} />
                       <span>{isCatalogSyncRunning ? 'Syncing...' : 'Sync Catalog'}</span>
@@ -623,7 +681,7 @@ export default function ChannelsPage() {
                       onClick={() => syncInventoryMutation.mutate(channelId)}
                       disabled={isStockSyncRunning}
                       className="flex items-center justify-center gap-1 bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-semibold py-2 rounded-xl border border-slate-700/60 transition disabled:opacity-50"
-                      title="Push platform available stock to Shopify"
+                      title={`Push platform available stock to ${channel.name}`}
                     >
                       <Boxes className="w-3 h-3 text-emerald-400" />
                       <span>{isStockSyncRunning ? 'Pushing...' : 'Sync Stock'}</span>
@@ -633,7 +691,7 @@ export default function ChannelsPage() {
                       onClick={() => syncPriceMutation.mutate(channelId)}
                       disabled={isPriceSyncRunning}
                       className="flex items-center justify-center gap-1 bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-semibold py-2 rounded-xl border border-slate-700/60 transition disabled:opacity-50"
-                      title="Push platform retail prices to Shopify"
+                      title={`Push platform retail prices to ${channel.name}`}
                     >
                       <DollarSign className="w-3 h-3 text-yellow-400" />
                       <span>{isPriceSyncRunning ? 'Pushing...' : 'Sync Price'}</span>
