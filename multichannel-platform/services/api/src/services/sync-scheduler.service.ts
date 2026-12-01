@@ -8,7 +8,9 @@ import {
 import {
   ChannelType,
   ChannelStatus,
+  ChannelProductStatus,
   MappingStatus,
+  SyncStatus,
 } from '@multichannel/shared';
 import { EbayService } from './ebay.service';
 import { ShopifyService } from './shopify.service';
@@ -125,14 +127,23 @@ export class SyncSchedulerService {
         .populate('channelProductId');
 
       const { host, token } = await EbayService.getValidCredentials(conn);
-      const marketplaceId = conn.config?.marketplaceId || (conn.name.toLowerCase().includes('uk') ? 'EBAY_GB' : undefined);
+      const { marketplaceId } = EbayService.resolveMarketplace(conn);
 
       for (const mapping of mappings) {
         const variant: any = mapping.canonicalVariantId;
         const canonicalProduct: any = mapping.canonicalProductId;
         const chProd: any = mapping.channelProductId;
 
+        if (!canonicalProduct) {
+          mapping.status = MappingStatus.UNMAPPED;
+          mapping.unmappedAt = new Date();
+          mapping.unmappedReason = 'Canonical product deleted';
+          await mapping.save();
+          continue;
+        }
+
         if (!variant || !chProd || !chProd.sku) continue;
+        if (chProd.status !== ChannelProductStatus.ACTIVE) continue;
 
         const invItem = await InventoryItem.findOne({
           organizationId: conn.organizationId,
@@ -173,6 +184,15 @@ export class SyncSchedulerService {
             }
             await chProd.save();
             logger.info(`SyncScheduler: Auto-pushed updated stock (${currentStock}) & price (${currentPrice}) to eBay for SKU ${chProd.sku}`);
+          } else if (setResult?.isEnded) {
+            chProd.status = ChannelProductStatus.ENDED;
+            chProd.syncStatus = SyncStatus.OUT_OF_SYNC;
+            await chProd.save();
+            mapping.status = MappingStatus.UNMAPPED;
+            mapping.unmappedAt = new Date();
+            mapping.unmappedReason = 'Listing ended on eBay';
+            await mapping.save();
+            logger.warn(`SyncScheduler: Listing ended on eBay for SKU ${chProd.sku}; marked ENDED and detached mapping.`);
           }
         }
       }

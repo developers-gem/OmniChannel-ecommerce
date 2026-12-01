@@ -247,7 +247,7 @@ export class SyncController {
                       currency,
                       siteId,
                     });
-                    if (updateResult?.success || existingListingId) {
+                    if (updateResult?.success) {
                       chProd.inventoryQuantity = invItem.availableToAllocate;
                       chProd.lastSyncedAt = new Date();
                       if (updateResult.listingId) {
@@ -255,6 +255,14 @@ export class SyncController {
                       }
                       await chProd.save();
                       syncedCount++;
+                    } else if (updateResult?.isEnded) {
+                      chProd.status = ChannelProductStatus.ENDED;
+                      chProd.syncStatus = SyncStatus.OUT_OF_SYNC;
+                      await chProd.save();
+                      mapping.status = MappingStatus.UNMAPPED;
+                      mapping.unmappedAt = new Date();
+                      mapping.unmappedReason = 'Listing ended on eBay';
+                      await mapping.save();
                     }
                   }
                 } catch (ebayInvErr: any) {
@@ -341,7 +349,7 @@ export class SyncController {
                     currency,
                     siteId,
                   });
-                  if (updateResult?.success || existingListingId) {
+                  if (updateResult?.success) {
                     chProd.price = finalPrice;
                     chProd.lastSyncedAt = new Date();
                     if (updateResult.listingId) {
@@ -349,6 +357,14 @@ export class SyncController {
                     }
                     await chProd.save();
                     syncedCount++;
+                  } else if (updateResult?.isEnded) {
+                    chProd.status = ChannelProductStatus.ENDED;
+                    chProd.syncStatus = SyncStatus.OUT_OF_SYNC;
+                    await chProd.save();
+                    mapping.status = MappingStatus.UNMAPPED;
+                    mapping.unmappedAt = new Date();
+                    mapping.unmappedReason = 'Listing ended on eBay';
+                    await mapping.save();
                   }
                 } catch (ebayPriceErr: any) {
                   logger.warn(`Failed to sync eBay price for SKU ${chProd.sku}: ${ebayPriceErr.message}`);
@@ -497,10 +513,23 @@ export class SyncController {
             const activeSkus = new Set<string>();
             const activeListingIds = new Set<string>();
 
+            // Respect local ENDED tombstones so deleted/unmapped items are never resurrected
+            const isItemTombstoned = await EbayService.getEndedTombstoneMatcher(req.tenantId, conn._id);
+
             for (const item of items) {
               const sku = (item.sku || '').trim();
-              const listingId = String(item.listingId || item.sku || '').trim();
+              const listingId = String(item.listingId || '').trim();
               const cleanSku = (sku || (listingId ? `EBAY-${listingId}` : `EBAY-ITEM-${Date.now()}`)).toUpperCase().trim();
+              const isLiveActive = Boolean(
+                item.isPublished === true ||
+                item.offerStatus === 'PUBLISHED' ||
+                (listingId.length > 0 && !['UNPUBLISHED', 'ENDED', 'INACTIVE', 'OUT_OF_STOCK'].includes(String(item.offerStatus || '').toUpperCase()))
+              );
+
+              if (!isLiveActive || isItemTombstoned(cleanSku, listingId)) {
+                continue;
+              }
+
               if (cleanSku) activeSkus.add(cleanSku);
               if (listingId) activeListingIds.add(listingId);
 
@@ -508,7 +537,15 @@ export class SyncController {
                 {
                   organizationId: req.tenantId,
                   channelConnectionId: conn._id,
-                  $or: [{ sku: cleanSku }, ...(listingId ? [{ externalProductId: listingId }] : [])],
+                  $or: [
+                    { sku: cleanSku },
+                    ...(listingId
+                      ? [
+                          { externalProductId: listingId, externalVariantId: cleanSku },
+                          { externalProductId: listingId, externalVariantId: { $in: ['', null] } },
+                        ]
+                      : []),
+                  ],
                 },
                 {
                   channelType: ChannelType.EBAY,

@@ -592,10 +592,224 @@ export class ProductsController {
     return ProductsController.unmapAndDelete(req, res);
   }
 
-  // POST /api/v1/products/:id/unmap-and-delete
-  static async unmapAndDelete(req: Request, res: Response) {
+  /**
+   * Helper to execute deletion of a single product from connected external stores and platform database.
+   */
+  static async executeProductDeletion(
+    productId: string,
+    tenantId: string,
+    deleteFromStores: boolean
+  ): Promise<{
+    success: boolean;
+    productId: string;
+    title: string;
+    masterSku: string;
+    unmappedCount: number;
+    unmappedStores: string[];
+    error?: string;
+  }> {
+    const product = await CanonicalProduct.findOne({
+      _id: productId,
+      organizationId: tenantId,
+    });
+
+    if (!product) {
+      return {
+        success: false,
+        productId,
+        title: '',
+        masterSku: '',
+        unmappedCount: 0,
+        unmappedStores: [],
+        error: 'Product not found',
+      };
+    }
+
+    // 1. Find all variants of this canonical product
+    const variants = await ProductVariant.find({
+      organizationId: tenantId,
+      canonicalProductId: product._id,
+    });
+    const variantIds = variants.map((v) => v._id);
+
+    // 2. Find all mappings for this product or any of its variants
+    const mappings = await ProductMapping.find({
+      organizationId: tenantId,
+      $or: [
+        { canonicalProductId: product._id },
+        { canonicalVariantId: { $in: variantIds } },
+      ],
+    })
+      .populate('channelConnectionId')
+      .populate('channelProductId');
+
+    let unmappedCount = 0;
+    const unmappedStores: string[] = [];
+
+    // 3. For each mapping: un-map, and optionally delete on external channels if deleteFromStores is true
+    for (const m of mappings) {
+      const conn: any = m.channelConnectionId;
+      const chProd: any = m.channelProductId;
+      if (!conn) continue;
+
+      if (deleteFromStores) {
+        if (conn.channelType === ChannelType.SHOPIFY && chProd?.externalProductId) {
+          try {
+            const { domain, token } = ShopifyService.getCredentials(conn);
+            const ok = await ShopifyService.deleteProduct(domain, token, chProd.externalProductId);
+            if (ok) {
+              unmappedStores.push(`Shopify (${conn.name})`);
+              unmappedCount++;
+            }
+          } catch (shErr: any) {
+            logger.warn(`Could not delete product ${chProd.externalProductId} from Shopify: ${shErr.message}`);
+          }
+        } else if (conn.channelType === ChannelType.EBAY) {
+          try {
+            const sku =
+              chProd?.sku ||
+              variants.find((v) => v._id.toString() === m.canonicalVariantId?.toString())?.sku ||
+              product.masterSku;
+            const rawListing =
+              chProd?.externalListingId ||
+              chProd?.externalProductId ||
+              chProd?.rawPayload?.listingId ||
+              chProd?.rawPayload?.itemId ||
+              chProd?.rawPayload?.ebayItem?.listingId ||
+              chProd?.rawPayload?.ebayItem?.itemId ||
+              chProd?.sku;
+            const listingId = String(rawListing || '').match(/\d{9,14}/)?.[0];
+            const { host, token } = await EbayService.getValidCredentials(conn);
+            const { siteId } = EbayService.resolveMarketplace(conn);
+            const ok = await EbayService.deleteInventoryItem(host, token, sku, listingId, siteId);
+            if (ok) {
+              unmappedStores.push(`eBay (${conn.name})`);
+              unmappedCount++;
+            }
+          } catch (ebErr: any) {
+            logger.warn(`Could not delete eBay item for product ${product.masterSku}: ${ebErr.message}`);
+          }
+        } else if (conn.channelType === ChannelType.CUSTOM_STORE) {
+          unmappedStores.push(`Custom Store (${conn.name})`);
+          unmappedCount++;
+        }
+
+        if (chProd?._id) {
+          if (conn.channelType === ChannelType.EBAY) {
+            await ChannelProduct.findByIdAndUpdate(chProd._id, {
+              $set: {
+                status: ChannelProductStatus.ENDED,
+                syncStatus: SyncStatus.OUT_OF_SYNC,
+              },
+            });
+          } else {
+            await ChannelProduct.deleteOne({ _id: chProd._id });
+          }
+        }
+      } else {
+        // Unmap only: keep store listing alive on eBay / Shopify, only detach mapping
+        if (conn.channelType === ChannelType.SHOPIFY) {
+          unmappedStores.push(`Shopify (${conn.name})`);
+        } else if (conn.channelType === ChannelType.EBAY) {
+          unmappedStores.push(`eBay (${conn.name})`);
+        } else {
+          unmappedStores.push(`${conn.name}`);
+        }
+        unmappedCount++;
+
+        if (chProd?._id) {
+          await ChannelProduct.findByIdAndUpdate(chProd._id, {
+            $set: {
+              syncStatus: SyncStatus.OUT_OF_SYNC,
+            },
+          });
+        }
+      }
+    }
+
+    // 4. Cascade delete database entities in a transaction
+    await runInTransaction(async (session) => {
+      const opts = session ? { session } : {};
+
+      await ProductMapping.deleteMany(
+        {
+          organizationId: tenantId,
+          $or: [
+            { canonicalProductId: product._id },
+            { canonicalVariantId: { $in: variantIds } },
+          ],
+        },
+        opts
+      );
+
+      await InventoryMovement.deleteMany(
+        {
+          organizationId: tenantId,
+          canonicalVariantId: { $in: variantIds },
+        },
+        opts
+      );
+
+      const allSkus = [product.masterSku, ...variants.map((v) => v.sku)].filter(Boolean);
+      await InventoryItem.deleteMany(
+        {
+          organizationId: tenantId,
+          $or: [
+            { canonicalVariantId: { $in: variantIds } },
+            { sku: { $in: allSkus } },
+          ],
+        },
+        opts
+      );
+
+      await ProductCostHistory.deleteMany(
+        {
+          organizationId: tenantId,
+          canonicalVariantId: { $in: variantIds },
+        },
+        opts
+      );
+
+      await ProductVariant.deleteMany(
+        {
+          organizationId: tenantId,
+          canonicalProductId: product._id,
+        },
+        opts
+      );
+
+      await CanonicalProduct.deleteOne(
+        {
+          _id: product._id,
+          organizationId: tenantId,
+        },
+        opts
+      );
+    });
+
+    return {
+      success: true,
+      productId,
+      title: product.title,
+      masterSku: product.masterSku,
+      unmappedCount,
+      unmappedStores,
+    };
+  }
+
+  // POST /api/v1/products/:id/unmap-channel
+  // Unmaps a product from a single specific channel, strictly preserving canonical product & variants
+  static async unmapChannel(req: Request, res: Response) {
     try {
       const { id } = req.params;
+      const { channelConnectionId, deleteFromStore = true } = req.body;
+
+      if (!channelConnectionId) {
+        return res.status(400).json({
+          success: false,
+          error: { message: 'Must provide channelConnectionId to unmap', code: 'INVALID_INPUT' },
+        });
+      }
 
       const product = await CanonicalProduct.findOne({
         _id: id,
@@ -609,14 +823,172 @@ export class ProductsController {
         });
       }
 
-      // 1. Find all variants of this canonical product
       const variants = await ProductVariant.find({
         organizationId: req.tenantId,
         canonicalProductId: product._id,
       });
       const variantIds = variants.map((v) => v._id);
 
-      // 2. Find all mappings for this product or any of its variants
+      const mappings = await ProductMapping.find({
+        organizationId: req.tenantId,
+        channelConnectionId,
+        $or: [
+          { canonicalProductId: product._id },
+          { canonicalVariantId: { $in: variantIds } },
+        ],
+      })
+        .populate('channelConnectionId')
+        .populate('channelProductId');
+
+      if (mappings.length === 0) {
+        return res.status(400).json({
+          success: false,
+          error: { message: 'Product is not mapped to this channel', code: 'NOT_MAPPED' },
+        });
+      }
+
+      let storeName = 'Sales Channel';
+      const doDeleteStoreListing =
+        deleteFromStore === true ||
+        deleteFromStore === 'true' ||
+        req.query?.deleteFromStore === 'true';
+
+      for (const m of mappings) {
+        const conn: any = m.channelConnectionId;
+        const chProd: any = m.channelProductId;
+        if (!conn) continue;
+        storeName = conn.name || storeName;
+
+        if (doDeleteStoreListing) {
+          if (conn.channelType === ChannelType.SHOPIFY && chProd?.externalProductId) {
+            try {
+              const { domain, token } = ShopifyService.getCredentials(conn);
+              await ShopifyService.deleteProduct(domain, token, chProd.externalProductId);
+            } catch (shErr: any) {
+              logger.warn(`Could not delete product ${chProd.externalProductId} from Shopify: ${shErr.message}`);
+            }
+          } else if (conn.channelType === ChannelType.EBAY) {
+            try {
+              const sku =
+                chProd?.sku ||
+                variants.find((v) => v._id.toString() === m.canonicalVariantId?.toString())?.sku ||
+                product.masterSku;
+              const rawListing =
+                chProd?.externalListingId ||
+                chProd?.externalProductId ||
+                chProd?.rawPayload?.listingId ||
+                chProd?.rawPayload?.itemId ||
+                chProd?.rawPayload?.ebayItem?.listingId ||
+                chProd?.rawPayload?.ebayItem?.itemId ||
+                chProd?.sku;
+              const listingId = String(rawListing || '').match(/\d{9,14}/)?.[0];
+              const { host, token } = await EbayService.getValidCredentials(conn);
+              const { siteId } = EbayService.resolveMarketplace(conn);
+              await EbayService.deleteInventoryItem(host, token, sku, listingId, siteId);
+            } catch (ebErr: any) {
+              logger.warn(`Could not delete eBay item for product ${product.masterSku}: ${ebErr.message}`);
+            }
+          }
+
+          if (chProd?._id) {
+            if (conn.channelType === ChannelType.EBAY) {
+              await ChannelProduct.findByIdAndUpdate(chProd._id, {
+                $set: {
+                  status: ChannelProductStatus.ENDED,
+                  syncStatus: SyncStatus.OUT_OF_SYNC,
+                },
+              });
+            } else {
+              await ChannelProduct.deleteOne({ _id: chProd._id });
+            }
+          }
+        } else {
+          // Detach only: keep store listing active
+          if (chProd?._id) {
+            await ChannelProduct.findByIdAndUpdate(chProd._id, {
+              $set: { syncStatus: SyncStatus.OUT_OF_SYNC },
+            });
+          }
+        }
+      }
+
+      // Delete only the ProductMapping records for this specific channel
+      await ProductMapping.deleteMany({
+        organizationId: req.tenantId,
+        channelConnectionId,
+        $or: [
+          { canonicalProductId: product._id },
+          { canonicalVariantId: { $in: variantIds } },
+        ],
+      });
+
+      // Count remaining active mappings for this product
+      const remainingMappings = await ProductMapping.countDocuments({
+        organizationId: req.tenantId,
+        status: MappingStatus.MAPPED,
+        $or: [
+          { canonicalProductId: product._id },
+          { canonicalVariantId: { $in: variantIds } },
+        ],
+      });
+
+      await NotificationService.create({
+        organizationId: req.tenantId!,
+        title: `Product Unmapped from ${storeName}`,
+        message: `Product "${product.title}" was successfully unmapped from ${storeName}${
+          doDeleteStoreListing ? ' (store listing removed)' : ''
+        }. Platform master product preserved.`,
+        severity: NotificationSeverity.INFO,
+        category: NotificationCategory.INTEGRATION,
+        link: '/products',
+      });
+
+      return res.json({
+        success: true,
+        data: {
+          message: `Product "${product.title}" successfully unmapped from ${storeName}. Master product preserved on platform.`,
+          channelConnectionId,
+          storeName,
+          remainingMappedCount: remainingMappings,
+        },
+      });
+    } catch (error: any) {
+      logger.error('Failed to unmap product from channel:', error);
+      return res.status(500).json({
+        success: false,
+        error: { message: error.message || 'Failed to unmap product from channel' },
+      });
+    }
+  }
+
+  // POST /api/v1/products/:id/unmap-all-channels
+  // Master unmap: detaches product from all connected channels, keeping master canonical product intact
+  static async unmapAllChannels(req: Request, res: Response) {
+    try {
+      const { id } = req.params;
+      const deleteFromStores =
+        req.body?.deleteFromStores === true ||
+        req.query?.deleteFromStores === 'true' ||
+        req.body?.deleteFromStores === 'true';
+
+      const product = await CanonicalProduct.findOne({
+        _id: id,
+        organizationId: req.tenantId,
+      });
+
+      if (!product) {
+        return res.status(404).json({
+          success: false,
+          error: { message: 'Product not found', code: 'NOT_FOUND' },
+        });
+      }
+
+      const variants = await ProductVariant.find({
+        organizationId: req.tenantId,
+        canonicalProductId: product._id,
+      });
+      const variantIds = variants.map((v) => v._id);
+
       const mappings = await ProductMapping.find({
         organizationId: req.tenantId,
         $or: [
@@ -627,15 +999,8 @@ export class ProductsController {
         .populate('channelConnectionId')
         .populate('channelProductId');
 
-      let unmappedCount = 0;
       const unmappedStores: string[] = [];
 
-      const deleteFromStores =
-        req.body?.deleteFromStores === true ||
-        req.query?.deleteFromStores === 'true' ||
-        req.body?.deleteFromStores === 'true';
-
-      // 3. For each mapping: un-map, and optionally delete on external channels if deleteFromStores is true
       for (const m of mappings) {
         const conn: any = m.channelConnectionId;
         const chProd: any = m.channelProductId;
@@ -645,11 +1010,8 @@ export class ProductsController {
           if (conn.channelType === ChannelType.SHOPIFY && chProd?.externalProductId) {
             try {
               const { domain, token } = ShopifyService.getCredentials(conn);
-              const ok = await ShopifyService.deleteProduct(domain, token, chProd.externalProductId);
-              if (ok) {
-                unmappedStores.push(`Shopify (${conn.name})`);
-                unmappedCount++;
-              }
+              await ShopifyService.deleteProduct(domain, token, chProd.externalProductId);
+              unmappedStores.push(`Shopify (${conn.name})`);
             } catch (shErr: any) {
               logger.warn(`Could not delete product ${chProd.externalProductId} from Shopify: ${shErr.message}`);
             }
@@ -659,55 +1021,49 @@ export class ProductsController {
                 chProd?.sku ||
                 variants.find((v) => v._id.toString() === m.canonicalVariantId?.toString())?.sku ||
                 product.masterSku;
-              const listingId =
+              const rawListing =
                 chProd?.externalListingId ||
-                (chProd?.externalProductId && /^\d+$/.test(chProd.externalProductId)
-                  ? chProd.externalProductId
-                  : undefined);
+                chProd?.externalProductId ||
+                chProd?.rawPayload?.listingId ||
+                chProd?.rawPayload?.itemId ||
+                chProd?.rawPayload?.ebayItem?.listingId ||
+                chProd?.rawPayload?.ebayItem?.itemId ||
+                chProd?.sku;
+              const listingId = String(rawListing || '').match(/\d{9,14}/)?.[0];
               const { host, token } = await EbayService.getValidCredentials(conn);
-              const ok = await EbayService.deleteInventoryItem(host, token, sku, listingId);
-              if (ok) {
-                unmappedStores.push(`eBay (${conn.name})`);
-                unmappedCount++;
-              }
+              const { siteId } = EbayService.resolveMarketplace(conn);
+              await EbayService.deleteInventoryItem(host, token, sku, listingId, siteId);
+              unmappedStores.push(`eBay (${conn.name})`);
             } catch (ebErr: any) {
               logger.warn(`Could not delete eBay item for product ${product.masterSku}: ${ebErr.message}`);
             }
           } else if (conn.channelType === ChannelType.CUSTOM_STORE) {
             unmappedStores.push(`Custom Store (${conn.name})`);
-            unmappedCount++;
           }
 
           if (chProd?._id) {
-            await ChannelProduct.findByIdAndUpdate(chProd._id, {
-              $set: {
-                status: ChannelProductStatus.ENDED,
-                syncStatus: SyncStatus.OUT_OF_SYNC,
-              },
-            });
+            if (conn.channelType === ChannelType.EBAY) {
+              await ChannelProduct.findByIdAndUpdate(chProd._id, {
+                $set: {
+                  status: ChannelProductStatus.ENDED,
+                  syncStatus: SyncStatus.OUT_OF_SYNC,
+                },
+              });
+            } else {
+              await ChannelProduct.deleteOne({ _id: chProd._id });
+            }
           }
         } else {
-          // Unmap only: keep store listing alive on eBay / Shopify, only detach mapping
-          if (conn.channelType === ChannelType.SHOPIFY) {
-            unmappedStores.push(`Shopify (${conn.name})`);
-          } else if (conn.channelType === ChannelType.EBAY) {
-            unmappedStores.push(`eBay (${conn.name})`);
-          } else {
-            unmappedStores.push(`${conn.name}`);
-          }
-          unmappedCount++;
-
+          unmappedStores.push(conn.name);
           if (chProd?._id) {
             await ChannelProduct.findByIdAndUpdate(chProd._id, {
-              $set: {
-                syncStatus: SyncStatus.OUT_OF_SYNC,
-              },
+              $set: { syncStatus: SyncStatus.OUT_OF_SYNC },
             });
           }
         }
       }
 
-      // 4. Delete mappings
+      // Delete all ProductMapping records for this product
       await ProductMapping.deleteMany({
         organizationId: req.tenantId,
         $or: [
@@ -716,60 +1072,85 @@ export class ProductsController {
         ],
       });
 
-      // 5. Delete inventory items & movements
-      await InventoryMovement.deleteMany({
-        organizationId: req.tenantId,
-        canonicalVariantId: { $in: variantIds },
-      });
-      await InventoryItem.deleteMany({
-        organizationId: req.tenantId,
-        canonicalVariantId: { $in: variantIds },
-      });
-
-      // 6. Delete cost history
-      await ProductCostHistory.deleteMany({
-        organizationId: req.tenantId,
-        canonicalProductId: product._id,
-      });
-
-      // 7. Delete variants
-      await ProductVariant.deleteMany({
-        organizationId: req.tenantId,
-        canonicalProductId: product._id,
-      });
-
-      // 8. Delete CanonicalProduct from platform
-      await CanonicalProduct.deleteOne({
-        _id: product._id,
-        organizationId: req.tenantId,
-      });
-
-      // 9. Send notification
+      // DO NOT delete CanonicalProduct, ProductVariant, InventoryItem!
       const storeDetails =
         unmappedStores.length > 0
-          ? deleteFromStores
-            ? `unmapped & removed from ${Array.from(new Set(unmappedStores)).join(', ')}`
-            : `unmapped from ${Array.from(new Set(unmappedStores)).join(', ')} (store listings kept active)`
+          ? `unmapped from ${Array.from(new Set(unmappedStores)).join(', ')}`
           : 'unmapped from all channels';
 
       await NotificationService.create({
-        organizationId: req.tenantId,
-        title: `Product Deleted and Unmapped: ${product.title}`,
-        message: `Product "${product.title}" (${product.masterSku}) was successfully ${storeDetails} and deleted from the platform.`,
+        organizationId: req.tenantId!,
+        title: `Product Unmapped from All Stores: ${product.title}`,
+        message: `Product "${product.title}" (${product.masterSku}) was successfully ${storeDetails}. Canonical master product is preserved.`,
+        severity: NotificationSeverity.INFO,
+        category: NotificationCategory.INTEGRATION,
+        link: '/products',
+      });
+
+      return res.json({
+        success: true,
+        data: {
+          message: `Product "${product.title}" was ${storeDetails}. It remains active in your platform catalog as 0 Mapped.`,
+          unmappedCount: mappings.length,
+          remainingMappedCount: 0,
+        },
+      });
+    } catch (error: any) {
+      logger.error('Failed to unmap product from all channels:', error);
+      return res.status(500).json({
+        success: false,
+        error: { message: error.message || 'Failed to unmap product from all channels' },
+      });
+    }
+  }
+
+  // POST /api/v1/products/:id/unmap-and-delete
+  static async unmapAndDelete(req: Request, res: Response) {
+    try {
+      const { id } = req.params;
+      const deleteFromStores =
+        req.body?.deleteFromStores === true ||
+        req.query?.deleteFromStores === 'true' ||
+        req.body?.deleteFromStores === 'true';
+
+      const result = await ProductsController.executeProductDeletion(
+        id,
+        req.tenantId!,
+        deleteFromStores
+      );
+
+      if (!result.success) {
+        return res.status(404).json({
+          success: false,
+          error: { message: result.error || 'Product not found', code: 'NOT_FOUND' },
+        });
+      }
+
+      const storeDetails =
+        result.unmappedStores.length > 0
+          ? deleteFromStores
+            ? `unmapped & removed from ${Array.from(new Set(result.unmappedStores)).join(', ')}`
+            : `unmapped from ${Array.from(new Set(result.unmappedStores)).join(', ')} (store listings kept active)`
+          : 'unmapped from all channels';
+
+      await NotificationService.create({
+        organizationId: req.tenantId!,
+        title: `Product Deleted and Unmapped: ${result.title}`,
+        message: `Product "${result.title}" (${result.masterSku}) was successfully ${storeDetails} and deleted from the platform.`,
         severity: NotificationSeverity.WARNING,
         category: NotificationCategory.INTEGRATION,
         link: '/products',
       });
 
       logger.info(
-        `[Product Unmap & Delete] Product "${product.title}" (${id}) unmapped from ${unmappedCount} channel listings and deleted from platform`
+        `[Product Unmap & Delete] Product "${result.title}" (${id}) unmapped from ${result.unmappedCount} channel listings and deleted from platform`
       );
 
       return res.json({
         success: true,
         data: {
-          message: `Product "${product.title}" successfully ${storeDetails} and deleted from platform catalog.`,
-          unmappedCount,
+          message: `Product "${result.title}" successfully ${storeDetails} and deleted from platform catalog.`,
+          unmappedCount: result.unmappedCount,
         },
       });
     } catch (error: any) {
@@ -777,6 +1158,96 @@ export class ProductsController {
       return res.status(500).json({
         success: false,
         error: { message: error.message || 'Failed to unmap and delete product' },
+      });
+    }
+  }
+
+  // POST /api/v1/products/bulk-delete
+  static async bulkDelete(req: Request, res: Response) {
+    try {
+      const { productIds, deleteFromStores = true } = req.body;
+
+      if (!Array.isArray(productIds) || productIds.length === 0) {
+        return res.status(400).json({
+          success: false,
+          error: { message: 'Must provide an array of productIds to delete' },
+        });
+      }
+
+      const uniqueIds = Array.from(new Set(productIds.map((id: any) => String(id)).filter(Boolean)));
+      if (uniqueIds.length === 0) {
+        return res.status(400).json({
+          success: false,
+          error: { message: 'No valid productIds provided' },
+        });
+      }
+
+      const succeeded: any[] = [];
+      const failed: any[] = [];
+      let totalUnmapped = 0;
+      const allStores: string[] = [];
+
+      for (const pId of uniqueIds) {
+        try {
+          const resDel = await ProductsController.executeProductDeletion(
+            pId,
+            req.tenantId!,
+            deleteFromStores
+          );
+          if (resDel.success) {
+            succeeded.push({
+              id: resDel.productId,
+              title: resDel.title,
+              masterSku: resDel.masterSku,
+            });
+            totalUnmapped += resDel.unmappedCount;
+            allStores.push(...resDel.unmappedStores);
+          } else {
+            failed.push({ id: pId, error: resDel.error || 'Failed to delete' });
+          }
+        } catch (err: any) {
+          logger.error(`Error deleting product ${pId} in bulkDelete:`, err);
+          failed.push({ id: pId, error: err.message || 'Unexpected deletion error' });
+        }
+      }
+
+      const uniqueStores = Array.from(new Set(allStores));
+      const storeDetails =
+        uniqueStores.length > 0
+          ? deleteFromStores
+            ? `removed from ${uniqueStores.join(', ')}`
+            : `unmapped from ${uniqueStores.join(', ')} (store listings kept active)`
+          : 'unmapped from all channels';
+
+      if (succeeded.length > 0) {
+        await NotificationService.create({
+          organizationId: req.tenantId!,
+          title: `Bulk Deletion: ${succeeded.length} Product(s) Deleted`,
+          message: `${succeeded.length} product(s) were successfully ${storeDetails} and removed from the platform.`,
+          severity: NotificationSeverity.WARNING,
+          category: NotificationCategory.INTEGRATION,
+          link: '/products',
+        });
+      }
+
+      return res.json({
+        success: true,
+        data: {
+          message: `Successfully deleted ${succeeded.length} of ${uniqueIds.length} product(s)${uniqueStores.length > 0 ? ` (${storeDetails})` : ''}.`,
+          deletedCount: succeeded.length,
+          failedCount: failed.length,
+          totalRequested: uniqueIds.length,
+          succeeded,
+          failed,
+          unmappedCount: totalUnmapped,
+          affectedStores: uniqueStores,
+        },
+      });
+    } catch (error: any) {
+      logger.error('Failed to perform bulk product deletion:', error);
+      return res.status(500).json({
+        success: false,
+        error: { message: error.message || 'Failed to perform bulk product deletion' },
       });
     }
   }
@@ -789,10 +1260,25 @@ export class ProductsController {
         ? new mongoose.Types.ObjectId(tenantId)
         : tenantId;
 
+      // 1. Fetch active channels (preserve ENDED eBay tombstones so deleted listings never resurrect)
+      const activeChannels = await ChannelConnection.find({
+        organizationId: tenantId,
+        status: ChannelStatus.ACTIVE,
+      }).lean();
+
+      const activeChannelIds = activeChannels.map((c) => c._id);
+      const activeChannelObjectIds = activeChannels
+        .map((c) => (mongoose.Types.ObjectId.isValid(c._id) ? new mongoose.Types.ObjectId(c._id) : null))
+        .filter(Boolean);
+
+      const channelFilterList = Array.from(
+        new Set([...activeChannelIds, ...activeChannelObjectIds])
+      );
+      const orgFilterList = [tenantId, tenantOrgId].filter(Boolean);
+
       const [
         totalMasterProducts,
         totalVariants,
-        activeChannels,
         activeMappings,
         storeProductCountsAgg,
         listingCountsAgg,
@@ -800,13 +1286,22 @@ export class ProductsController {
       ] = await Promise.all([
         CanonicalProduct.countDocuments({ organizationId: tenantId }),
         ProductVariant.countDocuments({ organizationId: tenantId }),
-        ChannelConnection.find({ organizationId: tenantId, status: ChannelStatus.ACTIVE }).lean(),
         ProductMapping.find(
-          { organizationId: tenantId, status: MappingStatus.MAPPED },
+          {
+            organizationId: tenantId,
+            channelConnectionId: { $in: activeChannelIds },
+            status: MappingStatus.MAPPED,
+          },
           { canonicalProductId: 1, channelConnectionId: 1 }
         ).lean(),
         ChannelProduct.aggregate([
-          { $match: { organizationId: tenantOrgId || tenantId } },
+          {
+            $match: {
+              organizationId: { $in: orgFilterList },
+              channelConnectionId: { $in: channelFilterList },
+              status: ChannelProductStatus.ACTIVE,
+            },
+          },
           {
             $group: {
               _id: {
@@ -823,11 +1318,23 @@ export class ProductsController {
           },
         ]),
         ChannelProduct.aggregate([
-          { $match: { organizationId: tenantOrgId || tenantId } },
+          {
+            $match: {
+              organizationId: { $in: orgFilterList },
+              channelConnectionId: { $in: channelFilterList },
+              status: ChannelProductStatus.ACTIVE,
+            },
+          },
           { $group: { _id: '$channelConnectionId', totalListings: { $sum: 1 } } },
         ]),
         ProductMapping.aggregate([
-          { $match: { organizationId: tenantOrgId || tenantId, status: MappingStatus.MAPPED } },
+          {
+            $match: {
+              organizationId: { $in: orgFilterList },
+              channelConnectionId: { $in: channelFilterList },
+              status: MappingStatus.MAPPED,
+            },
+          },
           { $group: { _id: '$channelConnectionId', totalMapped: { $sum: 1 } } },
         ]),
       ]);

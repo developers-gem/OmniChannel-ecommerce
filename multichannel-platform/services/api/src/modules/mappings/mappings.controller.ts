@@ -412,9 +412,18 @@ export class MappingsController {
         } else if (conn.channelType === ChannelType.EBAY && (chProd.sku || (mapping.canonicalVariantId as any)?.sku)) {
           try {
             const sku = chProd.sku || (mapping.canonicalVariantId as any)?.sku;
-            const listingId = chProd.externalListingId || (chProd.externalProductId && /^\d+$/.test(chProd.externalProductId) ? chProd.externalProductId : undefined);
+            const rawListing =
+              chProd.externalListingId ||
+              chProd.externalProductId ||
+              chProd.rawPayload?.listingId ||
+              chProd.rawPayload?.itemId ||
+              chProd.rawPayload?.ebayItem?.listingId ||
+              chProd.rawPayload?.ebayItem?.itemId ||
+              chProd.sku;
+            const listingId = String(rawListing || '').match(/\d{9,14}/)?.[0];
             const { host, token } = await EbayService.getValidCredentials(conn);
-            storeDeleted = await EbayService.deleteInventoryItem(host, token, sku, listingId);
+            const { siteId } = EbayService.resolveMarketplace(conn);
+            storeDeleted = await EbayService.deleteInventoryItem(host, token, sku, listingId, siteId);
             if (storeDeleted) {
               storeDeleteMessage = `and deleted/ended on eBay (${conn.name})`;
             }
@@ -643,6 +652,10 @@ export class MappingsController {
         });
       }
 
+      if (deleted.channelProductId) {
+        await ChannelProduct.deleteOne({ _id: deleted.channelProductId });
+      }
+
       return res.json({
         success: true,
         data: { message: 'Unmapped product record permanently dismissed' },
@@ -683,9 +696,18 @@ export class MappingsController {
           } else if (conn.channelType === ChannelType.EBAY && (chProd.sku || (m.canonicalVariantId as any)?.sku)) {
             try {
               const sku = chProd.sku || (m.canonicalVariantId as any)?.sku;
-              const listingId = chProd.externalListingId || (chProd.externalProductId && /^\d+$/.test(chProd.externalProductId) ? chProd.externalProductId : undefined);
+              const rawListing =
+                chProd.externalListingId ||
+                chProd.externalProductId ||
+                chProd.rawPayload?.listingId ||
+                chProd.rawPayload?.itemId ||
+                chProd.rawPayload?.ebayItem?.listingId ||
+                chProd.rawPayload?.ebayItem?.itemId ||
+                chProd.sku;
+              const listingId = String(rawListing || '').match(/\d{9,14}/)?.[0];
               const { host, token } = await EbayService.getValidCredentials(conn);
-              const deleted = await EbayService.deleteInventoryItem(host, token, sku, listingId);
+              const { siteId } = EbayService.resolveMarketplace(conn);
+              const deleted = await EbayService.deleteInventoryItem(host, token, sku, listingId, siteId);
               if (deleted) storeDeletedCount++;
             } catch {}
           }

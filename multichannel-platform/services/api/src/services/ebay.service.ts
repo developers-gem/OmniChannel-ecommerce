@@ -1294,14 +1294,14 @@ export class EbayService {
       siteId?: string;
       currency?: string;
     }
-  ): Promise<boolean> {
+  ): Promise<{ success: boolean; isEnded?: boolean; error?: string }> {
     const isSandbox = host.includes('sandbox');
     const endpoint = isSandbox
       ? 'https://api.sandbox.ebay.com/ws/api.dll'
       : 'https://api.ebay.com/ws/api.dll';
 
     const { listingId, sku, quantity, price, siteId = '3', currency } = params;
-    if (!listingId && !sku) return false;
+    if (!listingId && !sku) return { success: false, error: 'Missing listingId or sku' };
 
     const resolvedCurrency = currency || (siteId === '3' ? 'GBP' : (siteId === '77' ? 'EUR' : 'USD'));
 
@@ -1348,17 +1348,25 @@ export class EbayService {
       if (typeof xml === 'string') {
         if (xml.includes('<Ack>Success</Ack>') || xml.includes('<Ack>Warning</Ack>')) {
           logger.info(`[eBay Trading API] Successfully revised inventory status for SKU ${sku || 'N/A'} (ItemID: ${listingId || 'N/A'}, Qty: ${quantity}, Price: ${price} ${resolvedCurrency})`);
-          return true;
+          return { success: true };
         }
 
         const match = xml.match(/<LongMessage>(.*?)<\/LongMessage>/i) || xml.match(/<ShortMessage>(.*?)<\/ShortMessage>/i);
         const errMsg = match ? match[1] : 'eBay Trading API returned failure status';
-        logger.warn(`[eBay Trading API] ReviseInventoryStatus rejected for ItemID ${listingId || 'N/A'} (SKU ${sku || 'N/A'}): ${errMsg}`);
+        const codeMatch = xml.match(/<ErrorCode>(.*?)<\/ErrorCode>/i);
+        const errCode = codeMatch ? codeMatch[1].trim() : '';
+        const isEnded =
+          errCode === '291' ||
+          errCode === '1047' ||
+          errCode === '17' ||
+          /not allowed to revise an ended item|auction has (?:already )?been closed|listing is not active|ended|deleted/i.test(errMsg);
+        logger.warn(`[eBay Trading API] ReviseInventoryStatus rejected for ItemID ${listingId || 'N/A'} (SKU ${sku || 'N/A'}, Code ${errCode || 'N/A'}): ${errMsg}`);
+        return { success: false, isEnded, error: errMsg };
       }
-      return false;
+      return { success: false, error: 'Empty or non-string Trading API response' };
     } catch (err: any) {
       logger.warn(`[eBay Trading API] ReviseInventoryStatus network error for SKU ${sku || 'N/A'}: ${err.message}`);
-      return false;
+      return { success: false, error: err.message };
     }
   }
 
@@ -1378,7 +1386,7 @@ export class EbayService {
       siteId?: string;
       currency?: string;
     }
-  ): Promise<{ success: boolean; listingId?: string; error?: string }> {
+  ): Promise<{ success: boolean; listingId?: string; isEnded?: boolean; error?: string }> {
     const { sku, listingId, quantity, price, marketplaceId = 'EBAY_GB', siteId, currency } = params;
     const resolved = this.resolveMarketplace(marketplaceId);
     const activeSiteId = siteId || resolved.siteId;
@@ -1399,8 +1407,12 @@ export class EbayService {
           currency: activeCurrency,
         });
 
-        if (revised) {
+        if (revised.success) {
           return { success: true, listingId };
+        }
+        if (revised.isEnded) {
+          logger.warn(`[eBay] Listing ${listingId || 'N/A'} (SKU ${sku}) is ended on eBay; skipping REST publish to avoid resurrection.`);
+          return { success: false, listingId, isEnded: true, error: revised.error || 'Listing ended on eBay' };
         }
       } catch (revErr: any) {
         logger.warn(`Trading API revision failed for SKU ${sku}: ${revErr.message}`);
@@ -1487,9 +1499,21 @@ export class EbayService {
       });
 
       const xml = response.data;
-      if (typeof xml === 'string' && (xml.includes('<Ack>Success</Ack>') || xml.includes('<Ack>Warning</Ack>'))) {
-        logger.info(`[eBay Trading API] Successfully ended listing ItemID ${listingId}`);
-        return true;
+      if (typeof xml === 'string') {
+        if (xml.includes('<Ack>Success</Ack>') || xml.includes('<Ack>Warning</Ack>')) {
+          logger.info(`[eBay Trading API] Successfully ended listing ItemID ${listingId}`);
+          return true;
+        }
+        const msgMatch = xml.match(/<LongMessage>(.*?)<\/LongMessage>/i) || xml.match(/<ShortMessage>(.*?)<\/ShortMessage>/i);
+        const errMsg = msgMatch ? msgMatch[1] : 'Unknown EndItem error';
+        const codeMatch = xml.match(/<ErrorCode>(.*?)<\/ErrorCode>/i);
+        const errCode = codeMatch ? codeMatch[1].trim() : '';
+        // Error 1047: Auction has already been closed / listing already ended
+        if (errCode === '1047' || errCode === '291' || /already been closed|ended|not active/i.test(errMsg)) {
+          logger.info(`[eBay Trading API] Listing ItemID ${listingId} was already closed/ended on eBay (${errCode}: ${errMsg})`);
+          return true;
+        }
+        logger.warn(`[eBay Trading API] EndItem rejected for ItemID ${listingId} (${errCode || 'N/A'}): ${errMsg}`);
       }
       return false;
     } catch (err: any) {
@@ -1668,7 +1692,7 @@ export class EbayService {
       aspects?: Record<string, string[]>;
       listingId?: string;
     }
-  ): Promise<{ success: boolean; listingId?: string; offerId?: string; error?: string }> {
+  ): Promise<{ success: boolean; listingId?: string; offerId?: string; isEnded?: boolean; error?: string }> {
     const marketplace = productData.marketplaceId || (sku.includes('GB') || host.includes('uk') ? 'EBAY_GB' : 'EBAY_US');
     const { locale, currency, marketplaceId, siteId } = this.resolveMarketplace(marketplace);
     const client = this.getClient(host, token, locale);
@@ -1686,11 +1710,20 @@ export class EbayService {
             price: effectivePrice,
             siteId,
           });
-          if (revised) {
+          if (revised.success) {
             logger.info(`[eBay Live Revision] Successfully revised live eBay listing ${productData.listingId} for SKU ${sku} (Qty: ${productData.quantity}, Price: ${effectivePrice})`);
             return {
               success: true,
               listingId: productData.listingId,
+            };
+          }
+          if (revised.isEnded) {
+            logger.warn(`[eBay Live Revision] Listing ${productData.listingId} for SKU ${sku} is ended on eBay; refusing to create/republish offer.`);
+            return {
+              success: false,
+              listingId: productData.listingId,
+              isEnded: true,
+              error: revised.error || 'Listing is already ended on eBay',
             };
           }
         } catch (revErr: any) {
@@ -1777,11 +1810,20 @@ export class EbayService {
             price: effectivePrice,
             siteId,
           });
-          if (revised) {
+          if (revised.success) {
             return {
               success: true,
               listingId: existingListingId,
               offerId: offerResult.offerId,
+            };
+          }
+          if (revised.isEnded) {
+            return {
+              success: false,
+              listingId: existingListingId,
+              offerId: offerResult.offerId,
+              isEnded: true,
+              error: revised.error || 'Listing is already ended on eBay',
             };
           }
         }
@@ -1810,12 +1852,12 @@ export class EbayService {
   /**
    * Delete an inventory item and associated offers from eBay (supports both REST and Trading API ItemID)
    */
-  static async deleteInventoryItem(host: string, token: string, sku: string, listingId?: string): Promise<boolean> {
+  static async deleteInventoryItem(host: string, token: string, sku: string, listingId?: string, siteId: string = '3'): Promise<boolean> {
     const client = this.getClient(host, token);
     let deletedTrading = false;
     if (listingId) {
       try {
-        deletedTrading = await this.endTradingListing(host, token, listingId);
+        deletedTrading = await this.endTradingListing(host, token, listingId, siteId);
       } catch (err: any) {
         logger.warn(`Could not end Trading listing ${listingId} during deleteInventoryItem: ${err.message}`);
       }
@@ -1869,27 +1911,129 @@ export class EbayService {
    * Ingests newly created or modified listings, and automatically reconciles
    * ended/unlisted items on eBay so platform status and mappings stay strictly in sync.
    */
+  /**
+   * Build a matcher for ENDED eBay ChannelProduct tombstones so locally deleted
+   * or unmapped products are never resurrected by sync or import flows.
+   */
+  static async getEndedTombstoneMatcher(
+    organizationId: any,
+    channelConnectionId: any
+  ): Promise<(cleanSku: string, listingId: string) => boolean> {
+    const endedProds = await ChannelProduct.find({
+      organizationId,
+      channelConnectionId,
+      status: ChannelProductStatus.ENDED,
+    })
+      .select('sku externalProductId externalListingId externalVariantId')
+      .lean();
+
+    const endedSkus = new Set<string>();
+    const endedListingIds = new Set<string>();
+    const endedVariantPairs = new Set<string>();
+
+    for (const ep of endedProds) {
+      const epSku = (ep.sku || '').toUpperCase().trim();
+      const epProdId = String(ep.externalProductId || '').trim();
+      const epListId = String(ep.externalListingId || '').trim();
+      const epVarId = String(ep.externalVariantId || '').toUpperCase().trim();
+      if (epSku) endedSkus.add(epSku);
+      if (epProdId && epVarId) endedVariantPairs.add(`${epProdId}:${epVarId}`);
+      if (epListId && epVarId) endedVariantPairs.add(`${epListId}:${epVarId}`);
+      if (epProdId && (!epVarId || epVarId === epProdId.toUpperCase())) endedListingIds.add(epProdId);
+      if (epListId && (!epVarId || epVarId === epListId.toUpperCase() || epSku === `EBAY-${epListId}`)) {
+        endedListingIds.add(epListId);
+      }
+    }
+
+    return (cleanSku: string, listingId: string) =>
+      Boolean(
+        (cleanSku && endedSkus.has(cleanSku)) ||
+        (listingId && cleanSku && endedVariantPairs.has(`${listingId}:${cleanSku}`)) ||
+        (listingId && endedListingIds.has(listingId))
+      );
+  }
+
   static async syncAllEbayProducts(
     connection: any,
     organizationId: any
   ): Promise<{ totalItems: number; syncedCount: number; endedCount: number }> {
     const { host, token } = await this.getValidCredentials(connection);
+    const { siteId } = this.resolveMarketplace(connection);
     const items = await this.getInventoryItems(host, token, 100, connection);
     let syncedCount = 0;
     let endedCount = 0;
+
+    // Load locally ended tombstones so deleted/unmapped listings are NEVER resurrected
+    const isItemTombstoned = await this.getEndedTombstoneMatcher(organizationId, connection._id);
 
     const activeSkus = new Set<string>();
     const activeListingIds = new Set<string>();
 
     for (const item of items) {
-      const sku = (item.sku || '').toUpperCase().trim();
+      const rawSku = (item.sku || '').trim();
       const listingId = String(item.listingId || '').trim();
-      if (sku) activeSkus.add(sku);
-      if (listingId) activeListingIds.add(listingId);
+      const cleanSku = (rawSku || (listingId ? `EBAY-${listingId}` : '')).toUpperCase().trim();
+      const isLiveActive = Boolean(
+        item.isPublished === true ||
+        item.offerStatus === 'PUBLISHED' ||
+        (listingId.length > 0 && !['UNPUBLISHED', 'ENDED', 'INACTIVE', 'OUT_OF_STOCK'].includes(String(item.offerStatus || '').toUpperCase()))
+      );
+      if (isLiveActive && !isItemTombstoned(cleanSku, listingId)) {
+        if (cleanSku) activeSkus.add(cleanSku);
+        if (listingId) activeListingIds.add(listingId);
+      }
     }
 
     for (const item of items) {
       try {
+        const rawSku = (item.sku || '').trim();
+        const listingId = String(item.listingId || '').trim();
+        const cleanSku = (rawSku || (listingId ? `EBAY-${listingId}` : '')).toUpperCase().trim();
+        const isLiveActive = Boolean(
+          item.isPublished === true ||
+          item.offerStatus === 'PUBLISHED' ||
+          (listingId.length > 0 && !['UNPUBLISHED', 'ENDED', 'INACTIVE', 'OUT_OF_STOCK'].includes(String(item.offerStatus || '').toUpperCase()))
+        );
+
+        // Never resurrect an item that has an ENDED tombstone in our DB
+        if (isItemTombstoned(cleanSku, listingId)) {
+          if (isLiveActive) {
+            const safeListingId = listingId && !activeListingIds.has(listingId) ? listingId : undefined;
+            if (safeListingId || rawSku) {
+              await this.deleteInventoryItem(host, token, rawSku || cleanSku, safeListingId, siteId).catch(() => {});
+            }
+          }
+          continue;
+        }
+
+        // If the item on eBay is ended/unpublished/inactive, reconcile its ChannelProduct to ENDED
+        // and NEVER auto-ingest it into the Master Catalog!
+        if (!isLiveActive) {
+          if (cleanSku || listingId) {
+            await ChannelProduct.updateMany(
+              {
+                organizationId,
+                channelConnectionId: connection._id,
+                $or: [
+                  ...(cleanSku ? [{ sku: cleanSku }] : []),
+                  ...(listingId && cleanSku
+                    ? [{ externalProductId: listingId, externalVariantId: cleanSku }, { externalListingId: listingId, sku: cleanSku }]
+                    : listingId
+                    ? [{ externalProductId: listingId }, { externalListingId: listingId }]
+                    : []),
+                ],
+              },
+              {
+                $set: {
+                  status: ChannelProductStatus.ENDED,
+                  syncStatus: SyncStatus.OUT_OF_SYNC,
+                },
+              }
+            );
+          }
+          continue;
+        }
+
         const { mappedCount } = await this.ingestEbayProduct({
           organizationId,
           connection,

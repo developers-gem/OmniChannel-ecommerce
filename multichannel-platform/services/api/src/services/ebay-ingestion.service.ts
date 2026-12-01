@@ -127,10 +127,36 @@ export class EbayIngestionService {
       organizationId,
       channelConnectionId: connection._id,
       $or: [
-        ...(listingId ? [{ externalProductId: listingId }] : []),
         { sku: cleanSku },
+        ...(listingId
+          ? [
+              { externalProductId: listingId, externalVariantId: cleanSku },
+              { externalProductId: listingId, externalVariantId: { $in: ['', null] } },
+            ]
+          : []),
       ],
     });
+
+    // NEVER resurrect a product whose ChannelProduct record was marked ENDED (deleted/unmapped from platform)
+    if (channelProduct && channelProduct.status === ChannelProductStatus.ENDED) {
+      logger.info(`[eBay Ingestion] Skipping ended/tombstoned ChannelProduct SKU ${cleanSku} (Listing: ${listingId || 'N/A'}) to prevent resurrection.`);
+      return {
+        canonicalProductId: null,
+        canonicalVariantId: null,
+        channelProductId: channelProduct._id,
+        mappingId: null,
+        isNewProduct: false,
+        isNewVariant: false,
+        sku: cleanSku,
+        listingId,
+      };
+    }
+
+    const isLiveActive = Boolean(
+      ebayItem.isPublished === true ||
+      ebayItem.offerStatus === 'PUBLISHED' ||
+      (listingId && listingId.length > 0 && !['UNPUBLISHED', 'ENDED', 'INACTIVE', 'OUT_OF_STOCK'].includes(String(ebayItem.offerStatus || '').toUpperCase()))
+    );
 
     const channelProductPayload: any = {
       organizationId,
@@ -144,8 +170,8 @@ export class EbayIngestionService {
       barcode: '',
       price,
       inventoryQuantity: quantity,
-      status: ChannelProductStatus.ACTIVE,
-      syncStatus: SyncStatus.SYNCED,
+      status: isLiveActive ? ChannelProductStatus.ACTIVE : ChannelProductStatus.ENDED,
+      syncStatus: isLiveActive ? SyncStatus.SYNCED : SyncStatus.OUT_OF_SYNC,
       lastSyncedAt: new Date(),
       rawPayload: {
         ebayItem: ebayItem.raw || ebayItem,
@@ -185,6 +211,20 @@ export class EbayIngestionService {
     }
 
     if (!canonicalProduct) {
+      // If the item on eBay is ended, unpublished, or inactive, NEVER auto-create a CanonicalProduct in the Master Catalog!
+      if (!isLiveActive) {
+        return {
+          canonicalProductId: null,
+          canonicalVariantId: null,
+          channelProductId: channelProduct._id,
+          mappingId: null,
+          isNewProduct: false,
+          isNewVariant: false,
+          sku: cleanSku,
+          listingId,
+        };
+      }
+
       canonicalProduct = await CanonicalProduct.create({
         organizationId,
         title,
@@ -339,19 +379,23 @@ export class EbayIngestionService {
     });
 
     if (mapping) {
-      mapping.canonicalProductId = canonicalProduct._id;
-      mapping.canonicalVariantId = variant._id;
-      mapping.channelConnectionId = connection._id;
-      mapping.channelProductId = channelProduct._id;
-      mapping.channelType = ChannelType.EBAY;
-      mapping.mappingConfidence = MappingConfidence.EXACT_SKU;
-      mapping.syncPrice = true;
-      mapping.syncInventory = true;
-      mapping.status = MappingStatus.MAPPED;
-      mapping.updatedAt = new Date();
-      mapping.unmappedAt = undefined;
-      mapping.unmappedReason = undefined;
-      await mapping.save();
+      if (mapping.status === MappingStatus.UNMAPPED) {
+        logger.info(`[eBay Ingestion] Preserving UNMAPPED status for SKU ${cleanSku} without auto-remapping.`);
+      } else {
+        mapping.canonicalProductId = canonicalProduct._id;
+        mapping.canonicalVariantId = variant._id;
+        mapping.channelConnectionId = connection._id;
+        mapping.channelProductId = channelProduct._id;
+        mapping.channelType = ChannelType.EBAY;
+        mapping.mappingConfidence = MappingConfidence.EXACT_SKU;
+        mapping.syncPrice = true;
+        mapping.syncInventory = true;
+        mapping.status = MappingStatus.MAPPED;
+        mapping.updatedAt = new Date();
+        mapping.unmappedAt = undefined;
+        mapping.unmappedReason = undefined;
+        await mapping.save();
+      }
     } else {
       try {
         mapping = await ProductMapping.create({
@@ -409,7 +453,7 @@ export class EbayIngestionService {
       canonicalProductId: canonicalProduct._id,
       canonicalVariantId: variant._id,
       channelProductId: channelProduct._id,
-      mappingId: mapping?._id,
+      mappingId: mapping?.status === MappingStatus.MAPPED ? mapping._id : null,
       isNewProduct,
       isNewVariant,
       sku: cleanSku,
