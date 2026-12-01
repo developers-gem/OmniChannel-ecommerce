@@ -6,8 +6,7 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "dev": "nodemon",
-    "test": "vitest run",
-    "cleanup:db": "tsx src/scripts/cleanup-database.ts"
+    "test": "vitest run"
   },
   "dependencies": {
     "@multichannel/shared": "*",

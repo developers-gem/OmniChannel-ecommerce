@@ -118,11 +118,9 @@ export class InventoryController {
 
         // Check if row data changed / out-of-sync
         const hasExplicitDataChanged = item.isDataChanged === true || variant?.isDataChanged === true;
-        // Only flag as unsynced if an active, mapped channel product is explicitly OUT_OF_SYNC
         const hasUnsyncedMapping = variantMappings.length > 0 && variantMappings.some((m: any) => {
-          if (m.status !== MappingStatus.MAPPED || !m.channelProductId) return false;
           const chProd: any = m.channelProductId;
-          return chProd.syncStatus === SyncStatus.OUT_OF_SYNC;
+          return chProd?.syncStatus !== SyncStatus.SYNCED;
         });
         const isNeverSynced = variantMappings.length === 0;
 
@@ -305,8 +303,7 @@ export class InventoryController {
             try {
               const { host, token } = await EbayService.getValidCredentials(conn);
               const { marketplaceId, currency, siteId } = EbayService.resolveMarketplace(conn);
-              const rawListing = chProd.externalListingId || chProd.externalProductId || chProd.rawPayload?.listingId || chProd.sku;
-              const existingListingId = chProd.externalListingId || String(rawListing || '').match(/\d{9,14}/)?.[0];
+              const existingListingId = chProd.externalListingId || (chProd.externalProductId && /^\d+$/.test(chProd.externalProductId) ? chProd.externalProductId : undefined);
               const updateResult = await EbayService.updatePriceAndInventory(host, token, {
                 sku: chProd.sku,
                 listingId: existingListingId,
@@ -402,32 +399,26 @@ export class InventoryController {
         });
         if (!conn) continue;
 
-        // 1. Stock update logic with asymmetric threshold rule:
-        // Case 1: If requested stock > current platform stock, expand platform master inventory & record InventoryMovement.
-        // Case 2: If requested stock <= current platform stock, push to store only; DO NOT reduce or update platform master stock.
-        const currentPlatformStock = item.trackedStock ?? 0;
-        const requestedChannelStock = stock !== undefined && !isNaN(Number(stock))
-          ? Math.max(0, Number(stock))
-          : item.availableToAllocate;
+        // 1. Check if stock was modified
+        const previousStock = item.trackedStock;
+        if (stock !== undefined && !isNaN(Number(stock))) {
+          const newTrackedStock = Number(stock);
+          if (newTrackedStock !== previousStock) {
+            item.trackedStock = newTrackedStock;
+            item.availableToAllocate = Math.max(0, newTrackedStock - (item.reservedStock || 0) - (item.safetyStock || 0));
+            await item.save();
 
-        let platformStockUpdated = false;
-        if (requestedChannelStock > currentPlatformStock) {
-          const stockDelta = requestedChannelStock - currentPlatformStock;
-          item.trackedStock = requestedChannelStock;
-          item.availableToAllocate = Math.max(0, requestedChannelStock - (item.reservedStock || 0) - (item.safetyStock || 0));
-          await item.save();
-
-          await InventoryMovement.create({
-            organizationId: req.tenantId,
-            canonicalVariantId: variant._id,
-            changeType: InventoryChangeType.MANUAL_ADJUSTMENT,
-            quantityChanged: stockDelta,
-            previousTrackedStock: currentPlatformStock,
-            newTrackedStock: requestedChannelStock,
-            reason: `Platform master stock expanded via ${conn.name} channel adjustment (${currentPlatformStock} -> ${requestedChannelStock})`,
-            performedBy: req.user?.userId,
-          });
-          platformStockUpdated = true;
+            await InventoryMovement.create({
+              organizationId: req.tenantId,
+              canonicalVariantId: variant._id,
+              changeType: InventoryChangeType.MANUAL_ADJUSTMENT,
+              quantityChanged: newTrackedStock - previousStock,
+              previousTrackedStock: previousStock,
+              newTrackedStock: newTrackedStock,
+              reason: `Inventory & price adjustment for ${conn.name}`,
+              performedBy: req.user?.userId,
+            });
+          }
         }
 
         // 2. Check if platform base price or shipping charge modified
@@ -460,8 +451,7 @@ export class InventoryController {
               ? Number(price)
               : (currentFee > 0 ? Math.round(combined * (1 + currentFee / 100) * 100) / 100 : combined));
 
-        // Use requested channel stock as the target stock for this channel storefront push
-        const targetStock = requestedChannelStock;
+        const targetStock = item.availableToAllocate;
 
         // SHOPIFY SYNC
         if (conn.channelType === ChannelType.SHOPIFY) {
@@ -511,8 +501,6 @@ export class InventoryController {
                 status: 'SYNCED',
                 price: targetPrice,
                 stock: targetStock,
-                platformStock: item.trackedStock,
-                platformStockUpdated,
               });
             } else {
               // Publish new product to Shopify if not mapped yet
@@ -574,8 +562,6 @@ export class InventoryController {
                   status: 'PUBLISHED_AND_SYNCED',
                   price: targetPrice,
                   stock: targetStock,
-                  platformStock: item.trackedStock,
-                  platformStockUpdated,
                 });
               }
             }
@@ -603,8 +589,9 @@ export class InventoryController {
             }).populate('channelProductId');
 
             let channelProd: any = mapping?.channelProductId;
-            const rawListing = channelProd?.externalListingId || channelProd?.externalProductId || channelProd?.rawPayload?.listingId || channelProd?.sku;
-            const existingListingId = channelProd?.externalListingId || String(rawListing || '').match(/\d{9,14}/)?.[0];
+            const existingListingId = channelProd?.externalListingId ||
+              (channelProd?.externalProductId && /^\d+$/.test(channelProd.externalProductId) ? channelProd.externalProductId : undefined) ||
+              channelProd?.rawPayload?.listingId;
             const targetSku = channelProd?.sku || variant.sku;
 
             // 1. Try dedicated fast price & inventory update first
@@ -617,15 +604,6 @@ export class InventoryController {
               currency,
               siteId,
             });
-
-            if (updateResult.isEnded) {
-              if (channelProd?._id) {
-                channelProd.status = ChannelProductStatus.ENDED;
-                channelProd.syncStatus = SyncStatus.OUT_OF_SYNC;
-                await channelProd.save();
-              }
-              throw new Error(`Listing for SKU ${targetSku} has ended on eBay`);
-            }
 
             let listingId = updateResult.listingId || existingListingId;
 
@@ -713,8 +691,6 @@ export class InventoryController {
               price: targetPrice,
               stock: targetStock,
               listingId,
-              platformStock: item.trackedStock,
-              platformStockUpdated,
               note: 'Successfully pushed and synchronized to eBay',
             });
           } catch (ebayErr: any) {
@@ -755,8 +731,6 @@ export class InventoryController {
               status: 'SYNCED',
               price: targetPrice,
               stock: targetStock,
-              platformStock: item.trackedStock,
-              platformStockUpdated,
             });
           } catch (customErr: any) {
             results.push({
@@ -777,25 +751,6 @@ export class InventoryController {
       variant.isDataChanged = false;
       variant.lastSyncedAt = new Date();
       await variant.save();
-
-      // Also ensure all mapped ChannelProducts for this variant reflect SYNCED status
-      const mappingIds = await ProductMapping.find({
-        organizationId: req.tenantId,
-        canonicalVariantId: variant._id,
-        status: MappingStatus.MAPPED,
-      }).distinct('channelProductId');
-
-      if (mappingIds.length > 0) {
-        await ChannelProduct.updateMany(
-          { _id: { $in: mappingIds } },
-          {
-            $set: {
-              syncStatus: SyncStatus.SYNCED,
-              lastSyncedAt: new Date(),
-            },
-          }
-        );
-      }
 
       return res.json({
         success: true,

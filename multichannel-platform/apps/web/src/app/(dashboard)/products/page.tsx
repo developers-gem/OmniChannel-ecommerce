@@ -47,17 +47,8 @@ export default function ProductsPage() {
   const [isImporting, setIsImporting] = useState(false);
   const [notification, setNotification] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [productToDelete, setProductToDelete] = useState<any | null>(null);
-  const [deleteFromStores, setDeleteFromStores] = useState(true);
+  const [deleteFromStores, setDeleteFromStores] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
-  const [unmappingChannelId, setUnmappingChannelId] = useState<string | null>(null);
-  const [isUnmappingAll, setIsUnmappingAll] = useState(false);
-  const [showPlatformDeleteConfirm, setShowPlatformDeleteConfirm] = useState(false);
-
-  // Multi-select & Bulk deletion states
-  const [selectedProductIds, setSelectedProductIds] = useState<string[]>([]);
-  const [isBulkDeleteModalOpen, setIsBulkDeleteModalOpen] = useState(false);
-  const [bulkDeleteFromStores, setBulkDeleteFromStores] = useState(true);
-  const [bulkDeleteConfirmationText, setBulkDeleteConfirmationText] = useState('');
 
   // Channel filter state: 'ALL' | 'SHOPIFY' | 'EBAY' | 'CUSTOM_STORE' | 'ZERO_MAPPED'
   const [channelFilter, setChannelFilter] = useState<string>('ALL');
@@ -180,28 +171,6 @@ export default function ProductsPage() {
     },
   });
 
-  // Master cache & data invalidation across all related platform views
-  const invalidateAllProductRelatedQueries = async () => {
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['canonical-products'] }),
-      queryClient.invalidateQueries({ queryKey: ['products-summary-counts'] }),
-      queryClient.invalidateQueries({ queryKey: ['zero-mapped-count'] }),
-      queryClient.invalidateQueries({ queryKey: ['zero-mapped-products'] }),
-      queryClient.invalidateQueries({ queryKey: ['product-mappings'] }),
-      queryClient.invalidateQueries({ queryKey: ['channel-connections'] }),
-      queryClient.invalidateQueries({ queryKey: ['unmapped-mappings'] }),
-      queryClient.invalidateQueries({ queryKey: ['unmapped-mappings-count'] }),
-      queryClient.invalidateQueries({ queryKey: ['mapping-suggestions'] }),
-      queryClient.invalidateQueries({ queryKey: ['inventory-items'] }),
-      queryClient.invalidateQueries({ queryKey: ['inventory-movements'] }),
-      queryClient.invalidateQueries({ queryKey: ['dashboard-metrics'] }),
-      queryClient.invalidateQueries({ queryKey: ['dashboard-summary'] }),
-      queryClient.invalidateQueries({ queryKey: ['products-summary'] }),
-      queryClient.invalidateQueries({ queryKey: ['pnl-products'] }),
-      queryClient.invalidateQueries({ queryKey: ['pnl-summary'] }),
-    ]);
-  };
-
   const deleteMutation = useMutation({
     mutationFn: async ({ id, deleteFromStores }: { id: string; deleteFromStores: boolean }) => {
       setDeletingId(id);
@@ -210,11 +179,12 @@ export default function ProductsPage() {
       });
       return res.data;
     },
-    onSuccess: async (data: any) => {
-      await invalidateAllProductRelatedQueries();
-      if (productToDelete) {
-        setSelectedProductIds((prev) => prev.filter((id) => id !== productToDelete._id));
-      }
+    onSuccess: (data: any) => {
+      queryClient.invalidateQueries({ queryKey: ['canonical-products'] });
+      queryClient.invalidateQueries({ queryKey: ['product-mappings'] });
+      queryClient.invalidateQueries({ queryKey: ['channel-connections'] });
+      queryClient.invalidateQueries({ queryKey: ['products-summary'] });
+      queryClient.invalidateQueries({ queryKey: ['dashboard-summary'] });
       setProductToDelete(null);
       setDeletingId(null);
       setNotification({
@@ -230,130 +200,7 @@ export default function ProductsPage() {
       setDeletingId(null);
       setNotification({
         type: 'error',
-        text: err?.response?.data?.error?.message || err.message || 'Failed to unmap and delete product',
-      });
-      setTimeout(() => setNotification(null), 8000);
-    },
-  });
-
-  // Granular single-channel unmap mutation (preserves canonical product on platform)
-  const unmapSingleChannelMutation = useMutation({
-    mutationFn: async ({
-      productId,
-      channelConnectionId,
-      deleteFromStore,
-    }: {
-      productId: string;
-      channelConnectionId: string;
-      deleteFromStore: boolean;
-    }) => {
-      setUnmappingChannelId(channelConnectionId);
-      const res: any = await api.post(`/products/${productId}/unmap-channel`, {
-        channelConnectionId,
-        deleteFromStore,
-      });
-      return res.data;
-    },
-    onSuccess: async (data: any) => {
-      await invalidateAllProductRelatedQueries();
-      setUnmappingChannelId(null);
-      setNotification({
-        type: 'success',
-        text:
-          data?.data?.message ||
-          data?.message ||
-          'Product unmapped from channel. Master product preserved on platform.',
-      });
-      setTimeout(() => setNotification(null), 8000);
-    },
-    onError: (err: any) => {
-      setUnmappingChannelId(null);
-      setNotification({
-        type: 'error',
-        text:
-          err?.response?.data?.error?.message ||
-          err.message ||
-          'Failed to unmap product from channel',
-      });
-      setTimeout(() => setNotification(null), 8000);
-    },
-  });
-
-  // Master unmap from all channels mutation (preserves canonical product as 0 Mapped)
-  const unmapAllChannelsMutation = useMutation({
-    mutationFn: async ({
-      productId,
-      deleteFromStores,
-    }: {
-      productId: string;
-      deleteFromStores: boolean;
-    }) => {
-      setIsUnmappingAll(true);
-      const res: any = await api.post(`/products/${productId}/unmap-all-channels`, {
-        deleteFromStores,
-      });
-      return res.data;
-    },
-    onSuccess: async (data: any) => {
-      await invalidateAllProductRelatedQueries();
-      setIsUnmappingAll(false);
-      setNotification({
-        type: 'success',
-        text:
-          data?.data?.message ||
-          data?.message ||
-          'Product unmapped from all channels. Master product preserved as 0 Mapped.',
-      });
-      setTimeout(() => setNotification(null), 8000);
-    },
-    onError: (err: any) => {
-      setIsUnmappingAll(false);
-      setNotification({
-        type: 'error',
-        text:
-          err?.response?.data?.error?.message ||
-          err.message ||
-          'Failed to unmap product from all channels',
-      });
-      setTimeout(() => setNotification(null), 8000);
-    },
-  });
-
-  const bulkDeleteMutation = useMutation({
-    mutationFn: async ({
-      productIds,
-      deleteFromStores,
-    }: {
-      productIds: string[];
-      deleteFromStores: boolean;
-    }) => {
-      const res: any = await api.post('/products/bulk-delete', {
-        productIds,
-        deleteFromStores,
-      });
-      return res.data;
-    },
-    onSuccess: async (data: any) => {
-      await invalidateAllProductRelatedQueries();
-      setSelectedProductIds([]);
-      setIsBulkDeleteModalOpen(false);
-      setBulkDeleteConfirmationText('');
-      setNotification({
-        type: 'success',
-        text:
-          data?.data?.message ||
-          data?.message ||
-          'Selected products successfully deleted from connected stores and platform catalog!',
-      });
-      setTimeout(() => setNotification(null), 8000);
-    },
-    onError: (err: any) => {
-      setNotification({
-        type: 'error',
-        text:
-          err?.response?.data?.error?.message ||
-          err?.message ||
-          'Failed to bulk delete selected products',
+        text: err.message || 'Failed to unmap and delete product',
       });
       setTimeout(() => setNotification(null), 8000);
     },
@@ -500,28 +347,6 @@ export default function ProductsPage() {
   const products = productResponse?.data || [];
   const pagination = productResponse?.pagination;
   const activeChannels = (channelsData || []).filter((c: any) => c.status === 'ACTIVE');
-
-  // Multi-select helpers
-  const visibleProductIds = products.map((p: any) => p._id);
-  const isAllSelected =
-    visibleProductIds.length > 0 &&
-    visibleProductIds.every((id: string) => selectedProductIds.includes(id));
-  const isSomeSelected =
-    visibleProductIds.some((id: string) => selectedProductIds.includes(id)) && !isAllSelected;
-
-  const handleToggleSelectAll = () => {
-    if (isAllSelected) {
-      setSelectedProductIds((prev) => prev.filter((id) => !visibleProductIds.includes(id)));
-    } else {
-      setSelectedProductIds((prev) => Array.from(new Set([...prev, ...visibleProductIds])));
-    }
-  };
-
-  const handleToggleSelectProduct = (id: string) => {
-    setSelectedProductIds((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
-    );
-  };
 
   // Helper to get mappings for a specific product and channel
   const getProductMappingsForChannel = (productId: string, channelId: string) => {
@@ -836,11 +661,7 @@ export default function ProductsPage() {
             </div>
             <div className="text-xl font-extrabold text-emerald-400 mt-0.5">
               {summary?.shopify?.storeProductsCount ?? summary?.shopify?.productsCount ?? 0}{' '}
-              <span className="text-xs font-normal text-slate-400">
-                {(summary?.shopify?.storeProductsCount ?? summary?.shopify?.productsCount ?? 0) === 1
-                  ? 'store product'
-                  : 'store products'}
-              </span>
+              <span className="text-xs font-normal text-slate-400">store products</span>
             </div>
             <div className="text-[11px] text-slate-400 mt-0.5">
               <strong className="text-slate-200">
@@ -879,11 +700,7 @@ export default function ProductsPage() {
             </div>
             <div className="text-xl font-extrabold text-amber-400 mt-0.5">
               {summary?.ebay?.storeProductsCount ?? summary?.ebay?.productsCount ?? 0}{' '}
-              <span className="text-xs font-normal text-slate-400">
-                {(summary?.ebay?.storeProductsCount ?? summary?.ebay?.productsCount ?? 0) === 1
-                  ? 'store product'
-                  : 'store products'}
-              </span>
+              <span className="text-xs font-normal text-slate-400">store products</span>
             </div>
             <div className="text-[11px] text-slate-400 mt-0.5">
               <strong className="text-slate-200">
@@ -1206,18 +1023,6 @@ export default function ProductsPage() {
           <table className="w-full text-left text-xs">
             <thead className="bg-slate-800/60 text-slate-400 uppercase text-[10px] tracking-wider font-semibold border-b border-slate-800">
               <tr>
-                <th className="py-3 px-3 w-10 text-center">
-                  <input
-                    type="checkbox"
-                    ref={(el) => {
-                      if (el) el.indeterminate = isSomeSelected;
-                    }}
-                    checked={isAllSelected}
-                    onChange={handleToggleSelectAll}
-                    className="w-4 h-4 rounded border-slate-700 bg-slate-800 text-brand-500 focus:ring-brand-500 focus:ring-offset-slate-900 cursor-pointer accent-brand-500"
-                    title={isAllSelected ? 'Deselect all products on this page' : 'Select all products on this page'}
-                  />
-                </th>
                 <th className="py-3 px-4">Master SKU</th>
                 <th className="py-3 px-4">Product Name & Brand</th>
                 <th className="py-3 px-4 text-center">Variants</th>
@@ -1231,14 +1036,13 @@ export default function ProductsPage() {
             <tbody className="divide-y divide-slate-800/80">
               {isLoading ? (
                 <tr>
-                  <td colSpan={9} className="py-12 text-center text-slate-500">
+                  <td colSpan={8} className="py-12 text-center text-slate-500">
                     Loading canonical catalog...
                   </td>
                 </tr>
               ) : products.length > 0 ? (
                 products.map((p: any) => {
                   const pMappings = getProductMappings(p._id);
-                  const isProductSelected = selectedProductIds.includes(p._id);
                   const mappedChannels = Array.from(
                     new Set(
                       pMappings.map(
@@ -1249,20 +1053,7 @@ export default function ProductsPage() {
                   );
 
                   return (
-                    <tr
-                      key={p._id}
-                      className={`hover:bg-slate-800/40 transition ${
-                        isProductSelected ? 'bg-brand-950/20' : ''
-                      }`}
-                    >
-                      <td className="py-3.5 px-3 text-center" onClick={(e) => e.stopPropagation()}>
-                        <input
-                          type="checkbox"
-                          checked={isProductSelected}
-                          onChange={() => handleToggleSelectProduct(p._id)}
-                          className="w-4 h-4 rounded border-slate-700 bg-slate-800 text-brand-500 focus:ring-brand-500 focus:ring-offset-slate-900 cursor-pointer accent-brand-500"
-                        />
-                      </td>
+                    <tr key={p._id} className="hover:bg-slate-800/40 transition">
                       <td className="py-3.5 px-4 font-mono font-bold text-brand-400">
                         {p.masterSku}
                       </td>
@@ -1341,16 +1132,16 @@ export default function ProductsPage() {
 
                           {/* Unmap from channels & delete from platform */}
                           <button
-                            onClick={() => {
-                              setProductToDelete(p);
-                              setShowPlatformDeleteConfirm(false);
-                              setDeleteFromStores(true);
-                            }}
+                            onClick={() => setProductToDelete(p)}
                             disabled={deleteMutation.isPending && deletingId === p._id}
-                            title="Manage channel mappings and unmap from stores"
+                            title="Unmap from all channels (Shopify, eBay, Custom) and delete from platform"
                             className="flex items-center gap-1.5 px-2.5 py-1.5 bg-red-500/10 hover:bg-red-600 text-red-400 hover:text-white rounded-lg border border-red-500/20 hover:border-red-500 transition text-[11px] font-semibold cursor-pointer disabled:opacity-50"
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
+                            {deleteMutation.isPending && deletingId === p._id ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Trash2 className="w-3.5 h-3.5" />
+                            )}
                             <span>Unmap & Delete</span>
                           </button>
                         </div>
@@ -1360,7 +1151,7 @@ export default function ProductsPage() {
                 })
               ) : (
                 <tr>
-                  <td colSpan={9} className="py-12 text-center text-slate-500">
+                  <td colSpan={8} className="py-12 text-center text-slate-500">
                     <Package className="w-8 h-8 mx-auto text-slate-700 mb-2" />
                     {channelFilter === 'SHOPIFY' ? (
                       <div>
@@ -2092,257 +1883,114 @@ export default function ProductsPage() {
         </div>
       )}
 
-      {/* MODAL: Unmap from Channels & Store Management Modal */}
-      {productToDelete && (() => {
-        const prodMappings = getProductMappings(productToDelete._id);
-        const mappedChannels = (channelsData || []).filter((channel: any) => {
-          const chId = channel._id?._id || channel._id?.id || channel._id;
-          return prodMappings.some((m: any) => {
-            const mChId = m.channelConnectionId?._id || m.channelConnectionId;
-            return String(mChId) === String(chId) && m.status !== 'UNMAPPED';
-          });
-        });
-
-        return (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
-            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 max-w-lg w-full shadow-2xl relative animate-in fade-in zoom-in-95 duration-150">
-              <div className="flex items-start gap-3">
-                <div className="p-3 bg-amber-500/10 border border-amber-500/20 rounded-xl text-amber-400 shrink-0">
-                  <Unlink className="w-6 h-6" />
-                </div>
-                <div className="flex-1">
-                  <h3 className="text-base font-bold text-white">Unmap Product from Stores</h3>
-                  <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-                    Unmap this product from individual stores or unmap from all channels. The master canonical product remains safe in your platform catalog.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setProductToDelete(null);
-                    setShowPlatformDeleteConfirm(false);
-                  }}
-                  className="text-slate-500 hover:text-white text-lg font-bold p-1 rounded-lg transition"
-                >
-                  &times;
-                </button>
+      {/* MODAL: Unmap from Channels & Delete Product Confirmation Modal */}
+      {productToDelete && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
+          <div className="bg-slate-900 border border-red-500/30 rounded-2xl p-6 max-w-md w-full shadow-2xl relative animate-in fade-in zoom-in-95 duration-150">
+            <div className="flex items-start gap-3">
+              <div className="p-3 bg-red-500/10 border border-red-500/20 rounded-xl text-red-400 shrink-0">
+                <AlertTriangle className="w-6 h-6" />
               </div>
-
-              {/* Product Info Summary */}
-              <div className="mt-4 p-3 bg-slate-950/80 rounded-xl border border-slate-800/80 space-y-1.5 text-xs">
-                <div className="flex justify-between items-center">
-                  <span className="text-slate-400 font-medium">Product Title:</span>
-                  <span className="text-white font-semibold truncate max-w-[260px]">{productToDelete.title}</span>
-                </div>
-                <div className="flex justify-between items-center">
-                  <span className="text-slate-400 font-medium">Master SKU:</span>
-                  <span className="text-slate-200 font-mono font-semibold">{productToDelete.masterSku}</span>
-                </div>
-                <div className="flex justify-between items-center">
-                  <span className="text-slate-400 font-medium">Active Stores:</span>
-                  <span className="text-emerald-400 font-semibold">
-                    {mappedChannels.length > 0
-                      ? `${mappedChannels.length} Connected (${mappedChannels.map((c: any) => c.name).join(', ')})`
-                      : '0 Mapped (Catalog Only)'}
-                  </span>
-                </div>
-              </div>
-
-              {/* Store Deletion Option Checkbox */}
-              <label className="mt-3 flex items-start gap-2.5 p-3 rounded-xl bg-slate-950 border border-slate-800 cursor-pointer hover:border-slate-700 transition">
-                <input
-                  type="checkbox"
-                  checked={deleteFromStores}
-                  onChange={(e) => setDeleteFromStores(e.target.checked)}
-                  className="mt-0.5 rounded border-slate-700 text-brand-600 focus:ring-0 focus:ring-offset-0 bg-slate-900 accent-brand-500"
-                />
-                <div className="space-y-0.5">
-                  <span className="text-xs font-semibold text-slate-200 block">
-                    Also delete / end listings on external stores (Shopify, eBay)
-                  </span>
-                  <p className="text-[11px] text-slate-400 leading-normal">
-                    {deleteFromStores
-                      ? 'Checked: When unmapping, the active product listing is removed from Shopify / ended on eBay.'
-                      : 'Unchecked: External listings remain live and active on Shopify & eBay; only platform mappings are detached.'}
-                  </p>
-                </div>
-              </label>
-
-              {/* Connected Stores Boxes */}
-              <div className="mt-4 space-y-2.5">
-                <div className="flex items-center justify-between text-xs font-semibold text-slate-300">
-                  <span>Connected Store Listings ({mappedChannels.length})</span>
-                  {mappedChannels.length > 1 && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        unmapAllChannelsMutation.mutate({
-                          productId: productToDelete._id,
-                          deleteFromStores,
-                        })
-                      }
-                      disabled={isUnmappingAll || unmapSingleChannelMutation.isPending}
-                      className="text-[11px] font-bold text-amber-400 hover:text-amber-300 flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
-                    >
-                      {isUnmappingAll ? (
-                        <>
-                          <Loader2 className="w-3 h-3 animate-spin" />
-                          <span>Unmapping All Stores...</span>
-                        </>
-                      ) : (
-                        <>
-                          <Unlink className="w-3 h-3" />
-                          <span>Unmap from All Stores</span>
-                        </>
-                      )}
-                    </button>
-                  )}
-                </div>
-
-                {mappedChannels.length > 0 ? (
-                  <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
-                    {mappedChannels.map((channel: any) => {
-                      const chId = channel._id?._id || channel._id?.id || channel._id;
-                      const badge = getChannelBadge(channel.channelType);
-                      const isThisUnmapping =
-                        unmapSingleChannelMutation.isPending && unmappingChannelId === chId;
-
-                      return (
-                        <div
-                          key={chId}
-                          className="p-3 bg-slate-950/70 border border-slate-800 rounded-xl flex items-center justify-between gap-3 hover:border-slate-700 transition"
-                        >
-                          <div className="flex items-center gap-2.5">
-                            <div className="w-8 h-8 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-center">
-                              {badge.icon}
-                            </div>
-                            <div>
-                              <div className="text-xs font-bold text-white flex items-center gap-1.5">
-                                <span>{channel.name}</span>
-                                <span className="text-[9px] px-1.5 py-0.2 rounded font-semibold bg-slate-800 text-slate-400 border border-slate-700">
-                                  {badge.label}
-                                </span>
-                              </div>
-                              <span className="text-[10px] text-emerald-400 font-medium">Mapped & Synced</span>
-                            </div>
-                          </div>
-
-                          <button
-                            type="button"
-                            onClick={() =>
-                              unmapSingleChannelMutation.mutate({
-                                productId: productToDelete._id,
-                                channelConnectionId: chId,
-                                deleteFromStore: deleteFromStores,
-                              })
-                            }
-                            disabled={isThisUnmapping || isUnmappingAll}
-                            className="flex items-center gap-1.5 px-3 py-1.5 bg-red-500/10 hover:bg-red-600 text-red-400 hover:text-white rounded-lg border border-red-500/20 hover:border-red-500 transition text-[11px] font-semibold cursor-pointer disabled:opacity-50"
-                          >
-                            {isThisUnmapping ? (
-                              <>
-                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                <span>Unmapping...</span>
-                              </>
-                            ) : (
-                              <>
-                                <Unlink className="w-3.5 h-3.5" />
-                                <span>Unmap from {badge.label}</span>
-                              </>
-                            )}
-                          </button>
-                        </div>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <div className="p-4 bg-slate-950/60 border border-slate-800 rounded-xl text-center space-y-1">
-                    <CheckCircle2 className="w-6 h-6 text-emerald-400 mx-auto" />
-                    <p className="text-xs font-semibold text-slate-200">
-                      Product is 0 Mapped across all stores.
-                    </p>
-                    <p className="text-[11px] text-slate-400">
-                      It remains safely preserved in your Master Platform Catalog.
-                    </p>
-                  </div>
-                )}
-              </div>
-
-              {/* Platform Safety Guarantee Callout */}
-              <div className="mt-4 p-3 bg-emerald-950/30 border border-emerald-500/20 rounded-xl text-[11px] text-emerald-300 flex items-start gap-2">
-                <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400 mt-0.5" />
-                <span>
-                  <strong>Master Platform Preservation:</strong> Unmapping will disconnect external store listings without deleting your product, variants, or inventory from our platform.
-                </span>
-              </div>
-
-              {/* Separated Permanent Delete Danger Zone */}
-              <div className="mt-4 pt-3 border-t border-slate-800/80">
-                {!showPlatformDeleteConfirm ? (
-                  <div className="flex items-center justify-between text-xs">
-                    <button
-                      type="button"
-                      onClick={() => setShowPlatformDeleteConfirm(true)}
-                      className="text-[11px] text-red-400 hover:text-red-300 transition underline cursor-pointer"
-                    >
-                      Delete entire product from platform catalog instead?
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setProductToDelete(null);
-                        setShowPlatformDeleteConfirm(false);
-                      }}
-                      className="px-4 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-semibold transition cursor-pointer"
-                    >
-                      Done / Close
-                    </button>
-                  </div>
-                ) : (
-                  <div className="p-3 bg-red-950/40 border border-red-500/30 rounded-xl space-y-2">
-                    <div className="flex items-start gap-2 text-red-300 text-[11px]">
-                      <AlertTriangle className="w-4 h-4 shrink-0 text-red-400 mt-0.5" />
-                      <span>
-                        <strong>Permanent Catalog Deletion:</strong> This will permanently delete <em>{productToDelete.title}</em>, its variants, and stock from our database.
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-end gap-2 pt-1">
-                      <button
-                        type="button"
-                        onClick={() => setShowPlatformDeleteConfirm(false)}
-                        className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs font-semibold transition cursor-pointer"
-                      >
-                        Cancel
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setDeletingId(productToDelete._id);
-                          deleteMutation.mutate({ id: productToDelete._id, deleteFromStores });
-                        }}
-                        disabled={deleteMutation.isPending}
-                        className="flex items-center gap-1.5 px-3.5 py-1.5 bg-red-600 hover:bg-red-500 text-white rounded-lg text-xs font-bold shadow-lg shadow-red-600/30 transition cursor-pointer disabled:opacity-50"
-                      >
-                        {deleteMutation.isPending ? (
-                          <>
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            <span>Deleting from Platform...</span>
-                          </>
-                        ) : (
-                          <>
-                            <Trash2 className="w-3.5 h-3.5" />
-                            <span>Permanently Delete from Platform</span>
-                          </>
-                        )}
-                      </button>
-                    </div>
-                  </div>
-                )}
+              <div className="flex-1">
+                <h3 className="text-base font-bold text-white">Unmap from Channels & Delete Product</h3>
+                <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                  This action unmaps and removes the product from all external stores, then permanently removes it from your platform catalog.
+                </p>
               </div>
             </div>
+
+            <div className="mt-4 p-3.5 bg-slate-950/80 rounded-xl border border-slate-800/80 space-y-2 text-xs">
+              <div className="flex justify-between items-center">
+                <span className="text-slate-400 font-medium">Product:</span>
+                <span className="text-white font-semibold truncate max-w-[220px]">{productToDelete.title}</span>
+              </div>
+              <div className="flex justify-between items-center">
+                <span className="text-slate-400 font-medium">Master SKU:</span>
+                <span className="text-slate-200 font-mono font-semibold">{productToDelete.masterSku}</span>
+              </div>
+              <div className="flex justify-between items-center">
+                <span className="text-slate-400 font-medium">Mapped Channels:</span>
+                <span className="text-emerald-400 font-semibold">
+                  {getProductMappings(productToDelete._id).length > 0
+                    ? Array.from(new Set(getProductMappings(productToDelete._id).map((m: any) => m.channelType))).join(', ')
+                    : '0 Mapped (Catalog Only)'}
+                </span>
+              </div>
+            </div>
+
+            {/* Store Deletion Option Checkbox */}
+            <label className="mt-3 flex items-start gap-2.5 p-3 rounded-xl bg-slate-950 border border-slate-800 cursor-pointer hover:border-slate-700 transition">
+              <input
+                type="checkbox"
+                checked={deleteFromStores}
+                onChange={(e) => setDeleteFromStores(e.target.checked)}
+                className="mt-0.5 rounded border-slate-700 text-brand-600 focus:ring-0 focus:ring-offset-0 bg-slate-900"
+              />
+              <div className="space-y-0.5">
+                <span className="text-xs font-semibold text-slate-200">
+                  Also delete / end listings on external stores (eBay, Shopify)
+                </span>
+                <p className="text-[11px] text-slate-400 leading-normal">
+                  {deleteFromStores
+                    ? '⚠️ Warning: Listings will be actively ended/deleted on eBay and Shopify stores.'
+                    : 'Unchecked (Default): Unmaps and deletes product from this platform only, keeping your listings live and active on eBay and Shopify.'}
+                </p>
+              </div>
+            </label>
+
+            <div className="mt-3 p-3 bg-red-950/30 border border-red-500/20 rounded-xl text-[11px] text-red-300 flex items-start gap-2.5">
+              <Info className="w-4 h-4 shrink-0 text-red-400 mt-0.5" />
+              <div className="space-y-1">
+                <span className="font-semibold block text-red-200">Action Summary:</span>
+                <ol className="list-decimal list-inside space-y-0.5 text-slate-300">
+                  <li>Product mappings are detached from our platform.</li>
+                  {deleteFromStores ? (
+                    <li className="text-red-300">Listing is deleted / ended on connected eBay and Shopify stores.</li>
+                  ) : (
+                    <li className="text-emerald-400">External store listings (eBay, Shopify) remain active and untouched.</li>
+                  )}
+                  <li>Product, variants, and stock records are deleted from our platform catalog.</li>
+                </ol>
+              </div>
+            </div>
+
+            <div className="mt-6 flex items-center justify-end gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setProductToDelete(null);
+                  setDeleteFromStores(false);
+                }}
+                disabled={deleteMutation.isPending}
+                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-semibold transition cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDeletingId(productToDelete._id);
+                  deleteMutation.mutate({ id: productToDelete._id, deleteFromStores });
+                }}
+                disabled={deleteMutation.isPending}
+                className="flex items-center gap-2 px-4 py-2 bg-red-600 hover:bg-red-500 text-white rounded-xl text-xs font-semibold shadow-lg shadow-red-600/30 transition cursor-pointer disabled:opacity-50"
+              >
+                {deleteMutation.isPending ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Unmapping & Deleting...</span>
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Confirm Unmap & Delete</span>
+                  </>
+                )}
+              </button>
+            </div>
           </div>
-        );
-      })()}
+        </div>
+      )}
 
       {/* MODAL 4: 0-Mapped & Channel Gap Master Modal */}
       <ZeroMappedModal
@@ -2354,161 +2002,6 @@ export default function ProductsPage() {
           setTimeout(() => setNotification(null), 8000);
         }}
       />
-
-      {/* Floating Bulk Action Bar */}
-      {selectedProductIds.length > 0 && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-40 bg-slate-900/95 border border-slate-700/80 backdrop-blur-md px-5 py-3 rounded-2xl shadow-2xl flex items-center gap-4 text-xs animate-in fade-in slide-in-from-bottom-4 duration-200">
-          <div className="flex items-center gap-2">
-            <span className="w-2.5 h-2.5 rounded-full bg-brand-500 animate-pulse"></span>
-            <span className="font-bold text-white">
-              {selectedProductIds.length} {selectedProductIds.length === 1 ? 'product' : 'products'} selected
-            </span>
-          </div>
-
-          <div className="h-4 w-px bg-slate-700"></div>
-
-          <button
-            type="button"
-            onClick={() => setSelectedProductIds([])}
-            className="text-slate-400 hover:text-slate-200 font-medium transition cursor-pointer"
-          >
-            Deselect All
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setBulkDeleteConfirmationText('');
-              setBulkDeleteFromStores(true);
-              setIsBulkDeleteModalOpen(true);
-            }}
-            disabled={bulkDeleteMutation.isPending}
-            className="flex items-center gap-2 px-3.5 py-1.5 bg-red-600 hover:bg-red-500 text-white rounded-xl font-bold shadow-lg shadow-red-600/30 transition cursor-pointer disabled:opacity-50"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-            <span>Delete Selected ({selectedProductIds.length})</span>
-          </button>
-        </div>
-      )}
-
-      {/* MODAL: Bulk Delete Confirmation Modal */}
-      {isBulkDeleteModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
-          <div className="bg-slate-900 border border-red-500/40 rounded-2xl p-6 max-w-lg w-full shadow-2xl relative animate-in fade-in zoom-in-95 duration-150">
-            <div className="flex items-start gap-3">
-              <div className="p-3 bg-red-500/10 border border-red-500/20 rounded-xl text-red-400 shrink-0">
-                <AlertTriangle className="w-6 h-6" />
-              </div>
-              <div className="flex-1">
-                <h3 className="text-base font-bold text-white">
-                  Bulk Delete {selectedProductIds.length} Products
-                </h3>
-                <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-                  Permanently remove the selected products from your catalog and optionally delete their live listings on connected sales channels.
-                </p>
-              </div>
-            </div>
-
-            {/* Selected Products Preview */}
-            <div className="mt-4 p-3.5 bg-slate-950/80 rounded-xl border border-slate-800/80 text-xs">
-              <div className="text-slate-400 font-medium mb-2 flex items-center justify-between">
-                <span>Selected products:</span>
-                <span className="text-brand-400 font-bold">{selectedProductIds.length} Total</span>
-              </div>
-              <div className="max-h-36 overflow-y-auto space-y-1.5 pr-1 divide-y divide-slate-850">
-                {products
-                  .filter((p: any) => selectedProductIds.includes(p._id))
-                  .slice(0, 8)
-                  .map((p: any) => (
-                    <div key={p._id} className="pt-1.5 first:pt-0 flex items-center justify-between text-[11px]">
-                      <span className="text-slate-300 font-semibold truncate max-w-[240px]">{p.title}</span>
-                      <span className="font-mono text-slate-500 font-bold text-[10px]">{p.masterSku}</span>
-                    </div>
-                  ))}
-                {selectedProductIds.length > 8 && (
-                  <div className="pt-2 text-center text-slate-500 text-[11px] font-medium">
-                    ...and {selectedProductIds.length - 8} more products
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Store Deletion Option Checkbox */}
-            <label className="mt-4 flex items-start gap-3 p-3.5 rounded-xl bg-slate-950 border border-slate-800 cursor-pointer hover:border-slate-700 transition">
-              <input
-                type="checkbox"
-                checked={bulkDeleteFromStores}
-                onChange={(e) => setBulkDeleteFromStores(e.target.checked)}
-                className="mt-0.5 rounded border-slate-700 text-red-500 focus:ring-0 focus:ring-offset-0 bg-slate-900 accent-red-500"
-              />
-              <div className="space-y-0.5">
-                <span className="text-xs font-semibold text-slate-200 block">
-                  Also delete active listings from external stores (Shopify, eBay, Custom Stores)
-                </span>
-                <p className="text-[11px] text-slate-400 leading-normal">
-                  {bulkDeleteFromStores
-                    ? 'Warning: Active listings will be permanently deleted from connected sales channels.'
-                    : 'Unchecked: External listings remain live on Shopify & eBay; platform catalog records and mappings will be deleted.'}
-                </p>
-              </div>
-            </label>
-
-            {/* Safety Confirmation Input */}
-            <div className="mt-4">
-              <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                Type <strong className="text-red-400 font-bold">DELETE</strong> to confirm:
-              </label>
-              <input
-                type="text"
-                value={bulkDeleteConfirmationText}
-                onChange={(e) => setBulkDeleteConfirmationText(e.target.value)}
-                placeholder="DELETE"
-                className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-white placeholder-slate-600 focus:border-red-500 focus:ring-1 focus:ring-red-500 outline-none uppercase font-semibold tracking-wider"
-              />
-            </div>
-
-            <div className="mt-6 flex items-center justify-end gap-3">
-              <button
-                type="button"
-                onClick={() => {
-                  setIsBulkDeleteModalOpen(false);
-                  setBulkDeleteConfirmationText('');
-                }}
-                disabled={bulkDeleteMutation.isPending}
-                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-semibold transition cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  bulkDeleteMutation.mutate({
-                    productIds: selectedProductIds,
-                    deleteFromStores: bulkDeleteFromStores,
-                  });
-                }}
-                disabled={
-                  bulkDeleteMutation.isPending ||
-                  bulkDeleteConfirmationText.trim().toUpperCase() !== 'DELETE'
-                }
-                className="flex items-center gap-2 px-4 py-2 bg-red-600 hover:bg-red-500 text-white rounded-xl text-xs font-semibold shadow-lg shadow-red-600/30 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-              >
-                {bulkDeleteMutation.isPending ? (
-                  <>
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    <span>Deleting {selectedProductIds.length} Products...</span>
-                  </>
-                ) : (
-                  <>
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>Confirm Bulk Delete</span>
-                  </>
-                )}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

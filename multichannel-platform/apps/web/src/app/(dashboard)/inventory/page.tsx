@@ -116,6 +116,17 @@ export default function InventoryPage() {
 
   // Channel Sync / "Data Changed Sync Again" modal state
   const [syncItem, setSyncItem] = useState<InventoryRecord | null>(null);
+  const [channelSyncSelections, setChannelSyncSelections] = useState<
+    Record<
+      string,
+      {
+        enabled: boolean;
+        channelType: string;
+        price: number;
+        ebayMarkupPercent?: number;
+      }
+    >
+  >({});
   const [syncSuccessBanner, setSyncSuccessBanner] = useState<string | null>(null);
 
   // Store-level adjustment configurations for the Adjust modal
@@ -214,28 +225,14 @@ export default function InventoryPage() {
       const res: any = await api.post(`/inventory/${variantId}/sync-channels`, { channels });
       return res.data || res;
     },
-    onSuccess: async (data: any) => {
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['inventory-items'], exact: false }),
-        queryClient.invalidateQueries({ queryKey: ['canonical-products'], exact: false }),
-        queryClient.invalidateQueries({ queryKey: ['product-mappings'], exact: false }),
-        queryClient.invalidateQueries({ queryKey: ['products-summary-counts'], exact: false }),
-      ]);
-      await queryClient.refetchQueries({ queryKey: ['inventory-items'] });
-
-      const results = data?.results || [];
-      const anyExpanded = results.some((r: any) => r.platformStockUpdated);
-      const msg = anyExpanded
-        ? 'Channels synchronized! Platform master stock was updated to match higher channel allocation.'
-        : 'Channels synchronized! Channel stock updated without altering platform master warehouse stock.';
-      setSyncSuccessBanner(msg);
+    onSuccess: (data) => {
+      queryClient.invalidateQueries({ queryKey: ['inventory-items'] });
+      queryClient.invalidateQueries({ queryKey: ['canonical-products'] });
+      queryClient.invalidateQueries({ queryKey: ['product-mappings'] });
+      setSyncSuccessBanner('Channels successfully synchronized with latest inventory & pricing data!');
       setSyncItem(null);
       setAdjustItem(null);
-      setSyncingStoreId(null);
       setTimeout(() => setSyncSuccessBanner(null), 6000);
-    },
-    onError: () => {
-      setSyncingStoreId(null);
     },
   });
 
@@ -420,41 +417,65 @@ export default function InventoryPage() {
   // Open Channel Sync / "Data Changed Sync Again" Modal
   const handleOpenSync = (item: InventoryRecord) => {
     setSyncItem(item);
-  };
 
-  // Synchronize a specific mapped channel
-  const handleSyncSingleMappedChannel = (ch: ChannelDetail) => {
-    if (!syncItem) return;
-    setSyncingStoreId(ch.connectionId);
-    const variantId = syncItem.canonicalVariantId?._id || syncItem.canonicalVariantId;
+    // Initialize selections for connected channels
+    const initialSelections: Record<string, any> = {};
+    const basePrice = item.retailPrice || 0;
 
-    syncChannelsMutation.mutate({
-      variantId,
-      channels: [
-        {
-          channelConnectionId: ch.connectionId,
-          channelType: ch.channelType,
-          stock: syncItem.availableToAllocate,
-        },
-      ],
+    (item.channels || []).forEach((ch) => {
+      const isEbay = ch.channelType === 'EBAY';
+      // For eBay, suggest a default 10% fee markup to protect margins if not already set higher
+      const defaultEbayPrice = isEbay
+        ? parseFloat((basePrice * 1.1).toFixed(2))
+        : basePrice;
+
+      initialSelections[ch.connectionId] = {
+        enabled: true,
+        channelType: ch.channelType,
+        price: ch.channelPrice ?? defaultEbayPrice,
+        ebayMarkupPercent: isEbay ? 10 : 0,
+      };
     });
+
+    setChannelSyncSelections(initialSelections);
   };
 
-  // Synchronize all mapped channels
-  const handleSyncAllMappedChannels = () => {
+  // Handle eBay Price quick markup selection
+  const handleEbayQuickMarkup = (connectionId: string, percent: number) => {
     if (!syncItem) return;
-    setSyncingStoreId('ALL');
-    const variantId = syncItem.canonicalVariantId?._id || syncItem.canonicalVariantId;
-    const mapped = (syncItem.channels || []).filter((ch) => ch.isMapped);
+    const base = syncItem.retailPrice || 0;
+    const newPrice = parseFloat((base * (1 + percent / 100)).toFixed(2));
 
-    const channelsToSync = mapped.map((ch) => ({
-      channelConnectionId: ch.connectionId,
-      channelType: ch.channelType,
-      stock: syncItem.availableToAllocate,
+    setChannelSyncSelections((prev) => ({
+      ...prev,
+      [connectionId]: {
+        ...prev[connectionId],
+        price: newPrice,
+        ebayMarkupPercent: percent,
+      },
     }));
+  };
+
+  // Submit Sync to Channels
+  const handleConfirmSync = () => {
+    if (!syncItem) return;
+
+    const channelsToSync = Object.entries(channelSyncSelections)
+      .filter(([_, conf]) => conf.enabled)
+      .map(([connId, conf]) => ({
+        channelConnectionId: connId,
+        channelType: conf.channelType,
+        price: Number(conf.price),
+        ebayMarkupPercent: conf.ebayMarkupPercent,
+      }));
+
+    if (channelsToSync.length === 0) {
+      alert('Please select at least one channel to synchronize.');
+      return;
+    }
 
     syncChannelsMutation.mutate({
-      variantId,
+      variantId: syncItem.canonicalVariantId?._id || syncItem.canonicalVariantId,
       channels: channelsToSync,
     });
   };
@@ -1194,15 +1215,6 @@ export default function InventoryPage() {
                                   }}
                                   className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white font-mono text-xs focus:border-brand-500 focus:outline-none"
                                 />
-                                {Number(conf.stock) > (adjustItem.availableToAllocate ?? 0) ? (
-                                  <p className="text-[10px] text-amber-400 mt-1 flex items-center gap-1 font-mono">
-                                    <span>&uarr;</span> Greater than platform stock ({adjustItem.availableToAllocate}) &mdash; will increase platform master stock.
-                                  </p>
-                                ) : (
-                                  <p className="text-[10px] text-slate-400 mt-1 flex items-center gap-1 font-mono">
-                                    <span>&bull;</span> Channel stock &le; platform stock ({adjustItem.availableToAllocate}) &mdash; platform master stock preserved.
-                                  </p>
-                                )}
                               </div>
 
                               {/* Base Price & Shipping Inputs */}
@@ -1441,161 +1453,237 @@ export default function InventoryPage() {
       )}
 
       {/* CHANNEL SYNC / "DATA CHANGED - SYNC AGAIN" MODAL */}
-      {syncItem && (() => {
-        const mappedChannels = (syncItem.channels || []).filter((ch) => ch.isMapped);
-
-        return (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
-            <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-xl w-full p-6 shadow-2xl space-y-5 animate-in fade-in zoom-in-95 duration-150">
-              {/* Header */}
-              <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-                <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-xl bg-brand-500/20 border border-brand-500/40 flex items-center justify-center text-brand-400 shrink-0">
-                    <Globe className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <h3 className="text-base font-bold text-white">Channel Synchronization</h3>
-                    <p className="text-xs text-slate-400 mt-0.5 font-mono">
-                      SKU: <strong className="text-brand-300">{syncItem.sku}</strong> &bull; {syncItem.variantTitle}
-                    </p>
-                  </div>
+      {syncItem && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-xl w-full p-6 shadow-2xl space-y-5 animate-in fade-in zoom-in-95 duration-150">
+            {/* Header */}
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-brand-500/20 border border-brand-500/40 flex items-center justify-center text-brand-400 shrink-0">
+                  <Globe className="w-5 h-5" />
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setSyncItem(null)}
-                  className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-
-              {/* Product Info Bar - Clean, NO Price / Shipping clutter */}
-              <div className="flex items-center justify-between bg-slate-950 p-3.5 rounded-xl border border-slate-800 text-xs font-mono">
                 <div>
-                  <span className="text-[10px] text-slate-400 uppercase block font-semibold">Available Stock to Synchronize</span>
-                  <span className="text-sm font-bold text-emerald-400">{syncItem.availableToAllocate} units</span>
-                </div>
-                <div className="text-right">
-                  <span className="text-[10px] text-slate-400 uppercase block font-semibold">Mapped Channels</span>
-                  <span className="text-sm font-bold text-brand-300">
-                    {mappedChannels.length} Active {mappedChannels.length === 1 ? 'Store' : 'Stores'}
-                  </span>
+                  <h3 className="text-base font-bold text-white">Channel Synchronization</h3>
+                  <p className="text-xs text-slate-400 mt-0.5 font-mono">
+                    SKU: <strong className="text-white">{syncItem.sku}</strong> &bull; {syncItem.variantTitle}
+                  </p>
                 </div>
               </div>
+              <button
+                type="button"
+                onClick={() => setSyncItem(null)}
+                className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
 
-              {/* Mapped Channels List */}
-              <div className="space-y-3">
-                <h4 className="text-xs font-bold text-slate-300 uppercase tracking-wider flex items-center justify-between">
-                  <span>Mapped Sales Channels</span>
-                  <span className="text-[11px] text-slate-500 normal-case font-normal">
-                    Sync data directly with active stores
-                  </span>
-                </h4>
+            {/* Master Catalog Values */}
+            <div className="grid grid-cols-3 gap-3 bg-slate-950 p-3.5 rounded-xl border border-slate-800 text-xs font-mono">
+              <div>
+                <span className="text-[10px] text-slate-400 uppercase block">Available Stock</span>
+                <span className="text-sm font-bold text-emerald-400">{syncItem.availableToAllocate} units</span>
+              </div>
+              <div>
+                <span className="text-[10px] text-slate-400 uppercase block">Master Retail Price</span>
+                <span className="text-sm font-bold text-white">{format(syncItem.retailPrice)}</span>
+              </div>
+              <div>
+                <span className="text-[10px] text-slate-400 uppercase block">Shipping Charges</span>
+                <span className="text-sm font-bold text-slate-300">
+                  {syncItem.shippingCharge > 0 ? format(syncItem.shippingCharge) : 'Free'}
+                </span>
+              </div>
+            </div>
 
-                {mappedChannels.length > 0 ? (
-                  <div className="space-y-3 max-h-80 overflow-y-auto pr-1">
-                    {mappedChannels.map((ch) => {
-                      const isChannelSyncing =
-                        syncChannelsMutation.isPending &&
-                        (syncingStoreId === ch.connectionId || syncingStoreId === 'ALL');
-                      const isOutOfSync = syncItem.isDataChanged || ch.syncStatus !== 'SYNCED';
+            {/* Channels List with Custom Pricing (Special eBay Fee Markup) */}
+            <div className="space-y-3">
+              <h4 className="text-xs font-bold text-slate-300 uppercase tracking-wider flex items-center justify-between">
+                <span>Select Channels to Synchronize</span>
+                <span className="text-[11px] text-slate-500 normal-case font-normal">
+                  Customize prices per channel to optimize profit margins
+                </span>
+              </h4>
 
-                      return (
-                        <div
-                          key={ch.connectionId}
-                          className="p-4 rounded-xl border bg-slate-950 border-slate-800 hover:border-slate-700 transition flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                        >
-                          <div className="space-y-1">
-                            <div className="font-semibold text-white text-xs flex items-center gap-2">
-                              <span>{ch.name}</span>
-                              <span className="px-1.5 py-0.5 rounded text-[9px] font-mono font-bold uppercase bg-slate-800 text-slate-300 border border-slate-700">
-                                {ch.channelType}
+              {syncItem.channels && syncItem.channels.length > 0 ? (
+                <div className="space-y-3 max-h-80 overflow-y-auto pr-1">
+                  {syncItem.channels.map((ch) => {
+                    const isEbay = ch.channelType === 'EBAY';
+                    const config = channelSyncSelections[ch.connectionId] || {
+                      enabled: true,
+                      channelType: ch.channelType,
+                      price: ch.channelPrice ?? syncItem.retailPrice,
+                    };
+
+                    return (
+                      <div
+                        key={ch.connectionId}
+                        className={`p-4 rounded-xl border transition ${
+                          config.enabled
+                            ? isEbay
+                              ? 'bg-amber-950/20 border-amber-800/70'
+                              : 'bg-slate-950 border-slate-800'
+                            : 'bg-slate-950/40 border-slate-900 opacity-60'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between">
+                          <label className="flex items-center gap-3 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={config.enabled}
+                              onChange={(e) =>
+                                setChannelSyncSelections((prev) => ({
+                                  ...prev,
+                                  [ch.connectionId]: {
+                                    ...prev[ch.connectionId],
+                                    enabled: e.target.checked,
+                                  },
+                                }))
+                              }
+                              className="w-4 h-4 rounded text-brand-600 focus:ring-brand-500 bg-slate-900 border-slate-700"
+                            />
+                            <div>
+                              <div className="font-semibold text-white text-xs flex items-center gap-2">
+                                <span>{ch.name}</span>
+                                <span className="px-1.5 py-0.5 rounded text-[9px] font-mono font-bold uppercase bg-slate-800 text-slate-300 border border-slate-700">
+                                  {ch.channelType}
+                                </span>
+                                {ch.isMapped ? (
+                                  <span className="text-[10px] text-emerald-400 font-medium">
+                                    &bull; Mapped
+                                  </span>
+                                ) : (
+                                  <span className="text-[10px] text-brand-400 font-medium">
+                                    &bull; Ready to Push
+                                  </span>
+                                )}
+                              </div>
+                              <span className="text-[10px] text-slate-400 font-mono">
+                                {ch.lastSyncedAt
+                                  ? `Last synced: ${new Date(ch.lastSyncedAt).toLocaleString()}`
+                                  : 'Not yet synced to this channel'}
                               </span>
-                              {isOutOfSync ? (
-                                <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-500/20 text-amber-400 border border-amber-500/30 flex items-center gap-1">
-                                  <span>&bull;</span> Data Changed
-                                </span>
-                              ) : (
-                                <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 flex items-center gap-1">
-                                  <span>&bull;</span> In Sync
-                                </span>
-                              )}
                             </div>
-                            <span className="text-[10px] text-slate-400 font-mono block">
-                              {ch.lastSyncedAt
-                                ? `Last synced: ${new Date(ch.lastSyncedAt).toLocaleString()}`
-                                : 'Not yet synced to this channel'}
-                            </span>
+                          </label>
+
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs text-slate-400">Sync Price:</span>
+                            <div className="relative w-28">
+                              <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-500 font-mono text-xs">
+                                {symbol}
+                              </span>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min={0}
+                                disabled={!config.enabled}
+                                value={config.price}
+                                onChange={(e) =>
+                                  setChannelSyncSelections((prev) => ({
+                                    ...prev,
+                                    [ch.connectionId]: {
+                                      ...prev[ch.connectionId],
+                                      price: parseFloat(e.target.value) || 0,
+                                    },
+                                  }))
+                                }
+                                className="w-full pl-6 pr-2 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono text-xs text-right focus:border-brand-500 focus:outline-none disabled:opacity-50"
+                              />
+                            </div>
                           </div>
-
-                          <button
-                            type="button"
-                            disabled={syncChannelsMutation.isPending}
-                            onClick={() => handleSyncSingleMappedChannel(ch)}
-                            className="flex items-center justify-center gap-2 text-xs font-bold px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-500 text-white transition shadow-lg shadow-brand-600/20 cursor-pointer disabled:opacity-50 shrink-0"
-                          >
-                            {isChannelSyncing && syncingStoreId === ch.connectionId ? (
-                              <>
-                                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                                <span>Syncing with {ch.name}...</span>
-                              </>
-                            ) : (
-                              <>
-                                <RefreshCw className="w-3.5 h-3.5" />
-                                <span>Sync with {ch.name}</span>
-                              </>
-                            )}
-                          </button>
                         </div>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <div className="p-6 rounded-xl bg-slate-950 border border-slate-800 text-center space-y-2">
-                    <AlertCircle className="w-7 h-7 text-amber-400 mx-auto" />
-                    <p className="text-xs font-semibold text-white">No active store mappings found for this item</p>
-                    <p className="text-[11px] text-slate-400">
-                      This product is not currently mapped to any active sales channels. Map it first in the Product Mapping tab.
-                    </p>
-                  </div>
-                )}
-              </div>
 
-              {/* Actions Footer */}
-              <div className="flex items-center justify-between pt-3 border-t border-slate-800">
+                        {/* Special eBay Price / Fee Offset Section */}
+                        {isEbay && config.enabled && (
+                          <div className="mt-3 pt-3 border-t border-amber-900/40 text-xs">
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5 text-amber-300">
+                                <DollarSign className="w-3.5 h-3.5 text-amber-400" />
+                                <span className="font-semibold text-[11px]">
+                                  eBay Marketplace Fee Adjustment:
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-[10px] text-slate-400">Quick Fee Offset:</span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleEbayQuickMarkup(ch.connectionId, 10)}
+                                  className="px-2 py-0.5 rounded text-[10px] font-mono bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 cursor-pointer"
+                                >
+                                  +10%
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleEbayQuickMarkup(ch.connectionId, 15)}
+                                  className="px-2 py-0.5 rounded text-[10px] font-mono bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 cursor-pointer"
+                                >
+                                  +15%
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleEbayQuickMarkup(ch.connectionId, 0)}
+                                  className="px-2 py-0.5 rounded text-[10px] font-mono bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 cursor-pointer"
+                                >
+                                  Match Master
+                                </button>
+                              </div>
+                            </div>
+                            <p className="text-[10px] text-amber-200/80 mt-1 leading-relaxed">
+                              💡 eBay charges higher seller transaction fees (~13% - 15%). We recommend keeping the eBay price slightly higher to protect your profit margin.
+                            </p>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-center text-xs text-slate-400">
+                  <p>No active sales channels connected yet.</p>
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Connect Shopify or eBay under Channel Integrations to enable automated pushing.
+                  </p>
+                </div>
+              )}
+            </div>
+
+            {/* Actions */}
+            <div className="flex items-center justify-between pt-3 border-t border-slate-800">
+              <span className="text-[11px] text-slate-400 font-mono">
+                Syncs available stock ({syncItem.availableToAllocate}) & selected prices
+              </span>
+
+              <div className="flex items-center gap-2.5">
                 <button
                   type="button"
                   onClick={() => setSyncItem(null)}
-                  className="px-4 py-2 text-xs text-slate-400 hover:text-white transition cursor-pointer"
+                  className="px-4 py-2 text-xs text-slate-400 hover:text-white transition"
                 >
                   Cancel
                 </button>
-
-                {mappedChannels.length > 1 && (
-                  <button
-                    type="button"
-                    onClick={handleSyncAllMappedChannels}
-                    disabled={syncChannelsMutation.isPending}
-                    className="bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold px-5 py-2.5 rounded-xl transition shadow-lg shadow-emerald-600/30 flex items-center gap-2 cursor-pointer disabled:opacity-50"
-                  >
-                    {syncChannelsMutation.isPending && syncingStoreId === 'ALL' ? (
-                      <>
-                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                        <span>Syncing All Stores...</span>
-                      </>
-                    ) : (
-                      <>
-                        <Globe className="w-3.5 h-3.5" />
-                        <span>Sync All Mapped Stores ({mappedChannels.length})</span>
-                      </>
-                    )}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={handleConfirmSync}
+                  disabled={syncChannelsMutation.isPending}
+                  className="bg-brand-600 hover:bg-brand-500 text-white text-xs font-bold px-6 py-2.5 rounded-xl transition shadow-lg shadow-brand-600/30 flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                >
+                  {syncChannelsMutation.isPending ? (
+                    <>
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                      <span>Syncing to Channels...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Globe className="w-3.5 h-3.5" />
+                      <span>Sync Now to Selected Channels</span>
+                    </>
+                  )}
+                </button>
               </div>
             </div>
           </div>
-        );
-      })()}
+        </div>
+      )}
     </div>
   );
 }
